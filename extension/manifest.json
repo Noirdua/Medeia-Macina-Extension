@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Medeia-Macina",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Browse Hydrus and play it (or any page) in mpv through Medeia-Macina.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+CNE6T+cbMkd8UFdv0Ox+yd01v4d/MSNzNNZTxaf9G5L1mdHlTbuZmMpTnUncaaLBCw788YZlCelcY57oZLxyFMzcZOKHYWIjA89ttQRXhIIF4iefvt1Em9ApXe3JFTZkU4yTCPFFWt3QPu5no5lRAgijM/pvuxJgIaSJ1EHhxZtnOmta0ra9/S+O9D10iu0Pgo2y520TYs3X0VqyA9hEMrSMiDwCI0gwjfjGLzn9bI7MAZw8db8fOSWDVupqCywCPMSPcWTSVoApGLZKl/v8eVuVuQA4ORaNfK96rM0I2aPrFDofipTJd0L2xYheOUvqIDzdHJ7h5kL/HrSuSYafwIDAQAB",
   "minimum_chrome_version": "116",

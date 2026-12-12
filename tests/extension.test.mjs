@@ -23,7 +23,7 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.3.0')
+  assert.equal(manifest.version, '0.3.1')
   assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {

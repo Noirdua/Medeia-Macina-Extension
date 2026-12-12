@@ -474,3 +474,142 @@ def test_one_shot_caller_eof_does_not_abandon_a_running_resolve(tmp_path):
     mh.serve(io.BytesIO(frame({"id": 1, "op": "play", "items": [{"url": YT}]})), out, host)
     assert time.time() - t0 >= 0.4  # waited for the resolver
     assert any(c[0] == "loadfile" and c[1].startswith("https://googlevideo") for c in mpv.sent)
+
+
+# ---- v0.3.1: stuck/dead pipe recovery, busy deadline, resolve deadline -------------------------
+
+
+class ProbeMpv(FakeMpv):
+    """FakeMpv with the v0.3.1 plugin API (probe / owner_pids / kill_owners)."""
+
+    def __init__(self, states, owners=None):
+        super().__init__(running=True)
+        self.states = list(states)
+        self.owners = list(owners or [])
+        self.killed = []
+
+    def probe(self, timeout=2.0):
+        st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return {"state": st}
+
+    def owner_pids(self):
+        return list(self.owners)
+
+    def start(self, extra_args=None, **kw):
+        self.states = ["ok"]
+        return super().start(extra_args=extra_args, **kw)
+
+    def kill_owners(self, extra_pids=None):
+        self.killed.extend(extra_pids or self.owners)
+        self.owners = []
+        self.states = ["absent"]
+        return self.killed
+
+
+def test_play_recovers_unresponsive_mpv_by_killing_and_restarting(tmp_path, monkeypatch):
+    monkeypatch.setattr(mh, "UNRESPONSIVE_GRACE", 0.6)
+    mpv = ProbeMpv(["unresponsive"], owners=[777])
+    host, _, _ = make_host(tmp_path, mpv=mpv)
+    out = host.handle({"id": 1, "op": "play", "items": ["http://x/a.mp3"]})
+    assert out["ok"], out
+    assert mpv.killed == [777] and mpv.started is True
+
+
+def test_play_kills_zombie_owner_when_pipe_is_absent(tmp_path):
+    mpv = ProbeMpv(["absent"], owners=[555])
+    host, _, _ = make_host(tmp_path, mpv=mpv)
+    assert host.handle({"id": 1, "op": "play", "items": ["http://x/a.mp3"]})["ok"]
+    assert mpv.killed == [555] and mpv.started
+
+
+def test_play_reuses_healthy_mpv(tmp_path):
+    mpv = ProbeMpv(["ok"], owners=[1])
+    host, _, _ = make_host(tmp_path, mpv=mpv)
+    assert host.handle({"id": 1, "op": "play", "items": ["http://x/a.mp3"]})["ok"]
+    assert mpv.killed == [] and mpv.started is False
+
+
+def test_unresponsive_without_owner_on_windows_gives_clear_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(mh, "UNRESPONSIVE_GRACE", 0.2)
+    monkeypatch.setattr(mh.os, "name", "nt")
+    mpv = ProbeMpv(["unresponsive"], owners=[])
+    host, _, _ = make_host(tmp_path, mpv=mpv)
+    out = host.handle({"id": 1, "op": "play", "items": ["http://x/a.mp3"]})
+    assert not out["ok"] and "taskkill /IM mpv.exe /F" in out["error"]
+
+
+def test_watch_busy_turns_into_not_responding_after_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(mh, "BUSY_TIMEOUT", 0.5)
+    host, _, _ = make_host(tmp_path)
+    events = collect_events(host)
+
+    def slow(*a, **k):
+        raise ConnectionError("no response for media-title")
+
+    host.snapshot = slow
+    host.handle({"id": 1, "op": "watch", "interval": 0.5})
+    first = wait_event(events, "status")
+    assert first.get("busy") is True
+    import time as _t
+
+    end = _t.time() + 6
+    stuck = None
+    while _t.time() < end and stuck is None:
+        stuck = next((e for e in events if e.get("unresponsive")), None)
+        _t.sleep(0.05)
+    host.shutdown()
+    assert stuck and stuck["running"] is False and "Restart mpv" in stuck["error"]
+
+
+def test_resolve_has_a_hard_deadline(tmp_path, monkeypatch):
+    import time as _t
+    import types
+
+    monkeypatch.setattr(mh, "RESOLVE_TIMEOUT", 0.5)
+    host, mpv, _ = make_host(tmp_path)
+    ph = types.SimpleNamespace(_HELPER_SEND=None, _run_op=lambda op, data: _t.sleep(5) or {"success": True})
+    host._ph = ph
+    events = collect_events(host)
+    out = host.handle({"id": 1, "op": "play", "items": ["https://www.youtube.com/watch?v=abc"]})
+    assert out["ok"] and out["resolving"] == 1
+    ev = wait_event(events, "play-result", timeout=4)
+    assert ev["ok"] is False and "did not finish within" in ev["error"]
+
+
+def test_superseded_resolve_does_not_load_over_newer_play(tmp_path):
+    import threading as _th
+    import types
+
+    host, mpv, _ = make_host(tmp_path)
+    gate = _th.Event()
+
+    def run_op(op, data):
+        gate.wait(3)
+        ok = host._ph._HELPER_SEND(["loadfile", "http://stale", "replace"], "ytdlp-loadfile")
+        return {"success": ok}
+
+    host._ph = types.SimpleNamespace(_HELPER_SEND=None, _run_op=run_op)
+    events = collect_events(host)
+    host.handle({"id": 1, "op": "play", "items": ["https://www.youtube.com/watch?v=old"]})
+    host.handle({"id": 2, "op": "play", "items": ["http://x/new.mp3"]})
+    gate.set()
+    host.wait_pending(5)
+    assert ["loadfile", "http://stale", "replace"] not in mpv.sent
+    assert not [e for e in events if e.get("event") == "play-result"]
+
+
+def test_restart_mpv_op_kills_stuck_and_starts_fresh(tmp_path):
+    mpv = ProbeMpv(["unresponsive", "unresponsive", "unresponsive"], owners=[999])
+    host, _, _ = make_host(tmp_path, mpv=mpv)
+    out = host.handle({"id": 1, "op": "restart_mpv"})
+    assert out["ok"] and out["killed"] == [999] and out["was"] == "unresponsive" and mpv.started
+
+
+
+def test_mpv_log_errors_ignores_verbose_chatter(tmp_path):
+    f = tmp_path / "mpv.log"
+    f.write_text("[   0.049][v][cplayer] Failed sending hook command auto_profiles/on_load. Removing hook.\n"
+                 "[   0.102][d][vd] DR failed - disabling.\n"
+                 "[   1.500][e][ffmpeg] https: HTTP error 403 Forbidden\n")
+    errs = mh.mpv_log_errors(f, 0)
+    assert errs == ["[   1.500][e][ffmpeg] https: HTTP error 403 Forbidden"]

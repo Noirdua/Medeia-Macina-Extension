@@ -27,7 +27,14 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.3.0"
+HOST_VERSION = "0.3.1"
+# Timeouts (seconds). Everything that can hang has a short deadline and a clear error.
+PROBE_TIMEOUT = 2.0        # one IPC round trip to decide ok / absent / unresponsive
+UNRESPONSIVE_GRACE = 3.0   # how long an unresponsive mpv may stay busy before play recovers it
+BUSY_TIMEOUT = 12.0        # watcher: "busy" turns into "not responding" after this
+RESOLVE_TIMEOUT = 45.0     # yt-dlp resolve + load (plugin: 30 s + fallback)
+PLAYBACK_DEADLINE = 25.0   # after loadfile, warn if mpv still has not started playing
+MPV_NETWORK_TIMEOUT = 20   # mpv --network-timeout (default 60 s per stalled request)
 LOG_NAME = "medeia-extension-host.log"
 MPV_LOG_NAME = "mpv-extension.log"
 LOG_MAX_BYTES = 1024 * 1024
@@ -199,6 +206,9 @@ def is_ytdlp_url(url: str) -> bool:
 
 
 _ERROR_LINE = re.compile(r"(error|fail|403|404|unable|forbidden|not found|unsupported|sign in|bot)", re.I)
+# mpv --log-file lines look like "[  0.049][v][cplayer] ..."; verbose/debug/trace/info lines are
+# chatter ("Failed sending hook command ...", "DR failed") and must not be reported as play errors.
+_QUIET_LEVEL = re.compile(r"^\[\s*[\d.]+\]\[[vdti]\]")
 
 
 def mpv_log_errors(path: Path, offset: int, limit: int = 6) -> List[str]:
@@ -209,8 +219,18 @@ def mpv_log_errors(path: Path, offset: int, limit: int = 6) -> List[str]:
             text = f.read().decode("utf-8", errors="replace")
     except Exception:
         return []
-    lines = [redact(ln.strip()) for ln in text.splitlines() if _ERROR_LINE.search(ln) and "[statusline]" not in ln]
+    lines = [redact(ln.strip()) for ln in text.splitlines() if _ERROR_LINE.search(ln) and "[statusline]" not in ln
+             and (not _QUIET_LEVEL.match(ln) or "ERROR:" in ln)]
     return lines[-limit:]
+
+
+def _ytdlp_version() -> str:
+    try:
+        import yt_dlp  # type: ignore
+
+        return str(getattr(getattr(yt_dlp, "version", None), "__version__", "?"))
+    except Exception as exc:
+        return "unavailable (%s)" % type(exc).__name__
 
 
 class Host:
@@ -232,6 +252,7 @@ class Host:
         self._mpv_mod = None
         self._ph = None
         self._pending: List[threading.Thread] = []
+        self._play_gen = 0  # newest play request; older resolves must not load over it
 
     # -- settings ----------------------------------------------------------
     def medeia_root(self, msg: Dict[str, Any]) -> Path:
@@ -298,11 +319,88 @@ class Host:
         except HostError:
             return HERE / MPV_LOG_NAME
 
+    def probe(self, mpv: Any, timeout: float = 0.0) -> Dict[str, Any]:
+        """ok (answers IPC) / absent (nothing listening) / unresponsive (pipe open, no reply)."""
+        fn = getattr(mpv, "probe", None)
+        if callable(fn):
+            try:
+                return dict(fn(timeout=timeout or PROBE_TIMEOUT))
+            except Exception as exc:
+                return {"state": "unresponsive", "detail": "%s: %s" % (type(exc).__name__, exc)}
+        # older plugin / test double: connect-only check
+        return {"state": "ok" if self.reachable(mpv) else "absent"}
+
+    def _owner_pids(self, mpv: Any) -> List[int]:
+        pids: List[int] = []
+        fn = getattr(mpv, "owner_pids", None)
+        if callable(fn):
+            try:
+                pids = [int(p) for p in fn() or []]
+            except Exception as exc:
+                log.warning("listing mpv owner pids failed: %s", exc)
+        proc = self._mpv_proc
+        if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
+            pid = int(getattr(proc, "pid", 0) or 0)
+            if pid and pid not in pids:
+                pids.append(pid)
+        return pids
+
+    def recover_stuck(self, mpv: Any, why: str) -> List[int]:
+        """Kill an mpv that holds our IPC pipe but no longer answers, then wait for the pipe to go away."""
+        pids = self._owner_pids(mpv)
+        log.warning("recovering stuck mpv (%s): killing pids=%s", why, pids)
+        if not pids:
+            if os.name == "nt":
+                raise HostError(
+                    "mpv's IPC pipe is open but not answering (%s), and no mpv process owning it was found. "
+                    "Close it with: taskkill /IM mpv.exe /F  then try again." % why)
+            return []  # POSIX: a new mpv simply replaces the stale socket
+        killer = getattr(mpv, "kill_owners", None)
+        if callable(killer):
+            killer(extra_pids=pids)
+        else:
+            proc = self._mpv_proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        end = time.time() + 5.0
+        while time.time() < end:
+            st = self.probe(mpv)
+            if st.get("state") == "absent":
+                break
+            time.sleep(0.25)
+        self._drop_client()
+        log.info("stuck mpv recovery done; pipe state now %s", self.probe(mpv))
+        return pids
+
     def ensure_running(self, msg: Dict[str, Any]):
-        """Start mpv only here (an explicit play); never from status/watch/control."""
+        """Start mpv only here (an explicit play); never from status/watch/control.
+
+        A healthy mpv is reused. A stuck one (pipe accepts connections but does not
+        answer, or an mpv process owns the pipe name without serving it) is given
+        UNRESPONSIVE_GRACE seconds, then killed and replaced.
+        """
+        t0 = time.time()
         mpv = self.mpv(msg)
-        if mpv.is_running():
+        st = self.probe(mpv)
+        log.info("mpv probe before play: %s (%.0fms)", st, (time.time() - t0) * 1000)
+        if st.get("state") == "unresponsive":
+            end = time.time() + UNRESPONSIVE_GRACE
+            while time.time() < end and st.get("state") == "unresponsive":
+                time.sleep(0.5)
+                st = self.probe(mpv)
+            if st.get("state") == "unresponsive":
+                self.recover_stuck(mpv, "no IPC reply for %.0fs: %s" % (UNRESPONSIVE_GRACE, st.get("detail", "")))
+                st = {"state": "absent"}
+        if st.get("state") == "ok":
             return mpv
+        # absent: a leftover mpv process may still own the pipe name (window closed, process alive)
+        if getattr(mpv, "probe", None) is not None:
+            stale = self._owner_pids(mpv)
+            if stale:
+                self.recover_stuck(mpv, "mpv process(es) %s own the pipe name but are not serving it" % stale)
         mod = getattr(self, "_mpv_mod", None)
         if mod is not None and hasattr(mod, "_check_mpv_availability"):
             ok, reason = mod._check_mpv_availability()
@@ -317,17 +415,37 @@ class Host:
             pass
         extra.append("--log-file=%s" % mpv_log)
         extra.append("--msg-level=all=info,cplayer=v,ytdl_hook=v,ffmpeg=v,stream=v")
+        extra.append("--network-timeout=%d" % MPV_NETWORK_TIMEOUT)
         if root is not None:
             # Same interpreter/CLI the Medeia Lua would find, so its helper never falls
-            # back to a bare `python` (Store alias / console window).
+            # back to a bare python (Store alias / console window).
             py = self.python_exe(msg).replace("\\", "/")
             cli = str(root / "CLI.py").replace("\\", "/")
             extra.append("--script-opts=medeia-python_path=%s,medeia-cli_path=%s" % (py, cli))
         log.info("starting mpv (extra args: %s)", extra)
+        t1 = time.time()
         proc = mpv.start(extra_args=extra)
         self._track_mpv(proc)
-        if not mpv.wait_for_ipc(retries=50, delay_seconds=0.2):
-            raise HostError("mpv started but its IPC pipe did not come up (see %s)" % mpv_log)
+        info = getattr(mpv, "last_start", None)
+        if info:
+            log.info("mpv start flags: %s", info)
+        if getattr(mpv, "probe", None) is not None:
+            # Wait for a real IPC *reply*: a bare connect can still reach the stale pipe/socket
+            # of the process we just replaced.
+            end = time.time() + 10.0
+            st = {"state": "absent"}
+            while time.time() < end:
+                st = self.probe(mpv, timeout=0.5)
+                if st.get("state") == "ok":
+                    break
+                time.sleep(0.1)
+            if st.get("state") != "ok":
+                raise HostError("mpv started but did not answer on its IPC pipe within 10s (%s; see %s)" % (st.get("state"), mpv_log))
+            if proc is not None and st.get("pid") not in (None, getattr(proc, "pid", None)):
+                log.warning("IPC answered from pid %s, not the mpv we started (pid %s)", st.get("pid"), getattr(proc, "pid", None))
+        elif not mpv.wait_for_ipc(retries=50, delay_seconds=0.2):
+            raise HostError("mpv started but its IPC pipe did not come up within 10s (see %s)" % mpv_log)
+        log.info("mpv IPC up %.1fs after start (ensure_running total %.1fs)", time.time() - t1, time.time() - t0)
         return mpv
 
     def _track_mpv(self, proc: Any) -> None:
@@ -375,7 +493,10 @@ class Host:
         mode = str(msg.get("mode") or "replace")
         if mode not in ("replace", "append"):
             raise HostError("mode must be replace or append")
+        self._play_gen += 1
+        t0 = time.time()
         mpv = self.ensure_running(msg)
+        log.info("play: mpv ready in %.1fs", time.time() - t0)
         loaded = 0
         resolving = 0
         for idx, item in enumerate(items):
@@ -431,71 +552,129 @@ class Host:
             mark = mpv_log.stat().st_size
         except Exception:
             pass
+        gen = self._play_gen
 
         def work() -> None:
             t0 = time.time()
             ok, error = False, ""
+            box: Dict[str, Any] = {}
             try:
                 ph = self._helper_module(msg)
+                log.info("ytdlp resolve: helper module ready in %.1fs (yt-dlp %s)", time.time() - t0, _ytdlp_version())
 
                 def send(command, label=""):
+                    if gen != self._play_gen:
+                        log.info("dropping %s from a superseded play request", label or command[0])
+                        return False
+                    ts = time.time()
                     resp = mpv.send({"command": list(command)}, silent=True)
                     good = bool(resp and resp.get("error") == "success")
+                    took = time.time() - ts
                     if not good:
-                        log.warning("mpv ipc %s failed: %s", label or command[0], (resp or {}).get("error", "no response"))
+                        log.warning("mpv ipc %s failed after %.1fs: %s", label or command[0], took, (resp or {}).get("error", "no response"))
+                    elif took > 1.0:
+                        log.warning("mpv ipc %s slow: %.1fs", label or command[0], took)
                     return good
 
                 ph._HELPER_SEND = send
-                result = ph._run_op("ytdlp-resolve", {"url": url})
-                ok = bool(result.get("success"))
-                error = str(result.get("error") or "")
-                if result.get("stderr"):
-                    error = (error + " " + str(result["stderr"])).strip()
+
+                def run() -> None:
+                    try:
+                        box["result"] = ph._run_op("ytdlp-resolve", {"url": url})
+                    except Exception as exc:  # noqa: BLE001
+                        box["exc"] = exc
+                        box["tb"] = traceback.format_exc()
+
+                inner = threading.Thread(target=run, name="ytdlp-resolve-op", daemon=True)
+                inner.start()
+                inner.join(RESOLVE_TIMEOUT)
+                if inner.is_alive():
+                    error = ("yt-dlp resolve did not finish within %.0fs (network, cookies or a YouTube challenge); "
+                             "try again, or update yt-dlp: .venv\\Scripts\\pip install -U yt-dlp" % RESOLVE_TIMEOUT)
+                    log.error("ytdlp resolve TIMEOUT after %.0fs url=%s", RESOLVE_TIMEOUT, redact(url))
+                elif "exc" in box:
+                    error = "%s: %s" % (type(box["exc"]).__name__, box["exc"])
+                    log.error("ytdlp resolve crashed\n%s", box.get("tb", ""))
+                else:
+                    result = box.get("result") or {}
+                    ok = bool(result.get("success"))
+                    error = str(result.get("error") or "")
+                    if result.get("stderr"):
+                        error = (error + " " + str(result["stderr"])).strip()
             except Exception as exc:
                 error = "%s: %s" % (type(exc).__name__, exc)
                 log.error("ytdlp resolve crashed\n%s", traceback.format_exc())
             took = time.time() - t0
+            if gen != self._play_gen and not ok:
+                log.info("ytdlp resolve for a superseded play finished (%s) in %.1fs; not reporting", error, took)
+                return
             log.info("ytdlp resolve %s in %.1fs: %s url=%s", "ok" if ok else "FAILED", took, error, redact(url))
             self.emit({"event": "play-result", "ok": ok, "error": redact(error), "url": redact(url), "seconds": round(took, 1)})
             if ok:
-                self._post_play_check(msg, "ytdlp", mark)
+                self._post_play_check(msg, "ytdlp", mark, started=t0)
             self._kick.set()
 
         t = threading.Thread(target=work, name="ytdlp-resolve", daemon=True)
         self._pending.append(t)
         t.start()
 
-    def wait_pending(self, timeout: float = 120.0) -> None:
+    def wait_pending(self, timeout: float = RESOLVE_TIMEOUT + 5.0) -> None:
         """A one-shot caller (context menu) closes the port right after the reply; finish loading first."""
         end = time.time() + timeout
         for t in list(self._pending):
             t.join(max(0.0, end - time.time()))
         self._pending = [t for t in self._pending if t.is_alive()]
 
-    def _post_play_check(self, msg, kind: str, mark: Optional[int] = None) -> None:
-        """Log what mpv is doing a few seconds after a play, and surface its own errors."""
+    def _post_play_check(self, msg, kind: str, mark: Optional[int] = None, started: Optional[float] = None) -> None:
+        """Follow a play until mpv actually plays; log the time to first frame and surface stalls/errors."""
         mpv_log = self.mpv_log_path(msg)
         if mark is None:
             try:
                 mark = mpv_log.stat().st_size
             except Exception:
                 mark = 0
+        t_load = time.time()
+        t_req = started or t_load
+        gen = self._play_gen
 
         def check() -> None:
-            for delay in (4.0, 8.0):
-                if self._stop.wait(delay if delay == 4.0 else 4.0):
+            warned_stall = False
+            while not self._stop.wait(1.0):
+                if gen != self._play_gen:
                     return
+                age = time.time() - t_load
+                st = self.probe(self.mpv(msg))
+                if st.get("state") != "ok":
+                    if age >= BUSY_TIMEOUT:
+                        log.warning("post-play (%s) +%.0fs: mpv %s %s", kind, age, st.get("state"), st.get("detail", ""))
+                        self.emit({"event": "play-warning", "ok": False, "kind": kind, "unresponsive": st.get("state") == "unresponsive",
+                                   "error": "mpv stopped answering %.0fs after loading (%s). Use Restart mpv in the popup." % (age, st.get("state"))})
+                        return
+                    continue
                 try:
-                    props = {p: self.mpv(msg).get_property(p, None) for p in ("idle-active", "core-idle", "path", "media-title", "time-pos")}
+                    m = self.mpv(msg)
+                    props = {p: m.get_property(p, None) for p in ("idle-active", "core-idle", "time-pos", "paused-for-cache", "demuxer-cache-duration", "media-title")}
                 except Exception as exc:
                     log.warning("post-play check (%s) failed: %s", kind, exc)
                     return
-                errors = mpv_log_errors(mpv_log, mark)
-                log.info("post-play check (%s) +%.0fs: %s errors=%s", kind, delay, redact(json.dumps(props, default=str)), errors)
+                tp = props.get("time-pos")
                 idle = props.get("idle-active") is True
-                if idle or errors:
+                if not idle and isinstance(tp, (int, float)) and tp > 0:
+                    log.info("post-play (%s): PLAYING %.1fs after loadfile, %.1fs after the play request", kind, age, time.time() - t_req)
+                    return
+                errors = mpv_log_errors(mpv_log, mark)
+                if (idle and age >= 4.0) or errors:
+                    log.info("post-play check (%s) +%.0fs: %s errors=%s", kind, age, redact(json.dumps(props, default=str)), errors)
                     self.emit({"event": "play-warning", "ok": False, "kind": kind, "idle": idle, "errors": errors,
-                               "error": "mpv is idle after loading; see %s" % mpv_log if idle else "; ".join(errors)})
+                               "error": "mpv is idle after loading; see %s" % mpv_log if idle and not errors else "; ".join(errors)})
+                    return
+                if age >= PLAYBACK_DEADLINE and not warned_stall:
+                    warned_stall = True
+                    log.warning("post-play (%s) +%.0fs: still not playing: %s", kind, age, redact(json.dumps(props, default=str)))
+                    self.emit({"event": "play-warning", "ok": False, "kind": kind, "stalled": True,
+                               "error": "mpv has not started playing %.0fs after loading (buffering: %s). See the mpv log in the bug report."
+                               % (age, props.get("paused-for-cache"))})
+                if age >= PLAYBACK_DEADLINE * 4:
                     return
 
         threading.Thread(target=check, name="post-play", daemon=True).start()
@@ -512,6 +691,26 @@ class Host:
         "volume": lambda h, m, msg: h.command(m, "set_property", "volume", max(0.0, min(130.0, float(msg.get("value") or 0)))),
         "jump": lambda h, m, msg: h.command(m, "set_property", "playlist-pos", int(msg.get("value") or 0)),
     }
+
+    def op_restart_mpv(self, msg):
+        """User-requested recovery: quit (or kill) the current mpv and start a fresh one."""
+        mpv = self.mpv(msg)
+        st = self.probe(mpv)
+        killed: List[int] = []
+        if st.get("state") == "ok":
+            try:
+                mpv.send({"command": ["quit"]}, silent=True)
+            except Exception:
+                pass
+            end = time.time() + 3.0
+            while time.time() < end and self.probe(mpv).get("state") != "absent":
+                time.sleep(0.2)
+        if self.probe(mpv).get("state") != "absent" or self._owner_pids(mpv):
+            killed = self.recover_stuck(mpv, "restart requested (state %s)" % st.get("state"))
+        self._play_gen += 1
+        self.ensure_running(msg)
+        self._kick.set()
+        return {"restarted": True, "killed": killed, "was": st.get("state")}
 
     def op_control(self, msg):
         action = str(msg.get("action") or "")
@@ -613,29 +812,56 @@ class Host:
     def _watch_loop(self) -> None:
         last = None
         failures = 0
+        busy_since: Optional[float] = None
+        unresponsive_sent = False
+        was_running: Optional[bool] = None
         delay = self._watch_interval
         log.info("watch started (interval %.1fs)", self._watch_interval)
         while not self._stop.is_set():
             if self._watching:
                 try:
                     st = self.snapshot(self._watch_msg, persistent=True)
-                    failures = 0
+                    if busy_since is not None:
+                        log.info("mpv answered again after %.1fs busy", time.time() - busy_since)
+                    failures, busy_since, unresponsive_sent = 0, None, False
+                    running = bool(st.get("running"))
+                    if was_running and not running:
+                        proc = self._mpv_proc
+                        log.info("mpv went away (tracked exit code %s)", getattr(proc, "returncode", None) if proc else "n/a")
+                    was_running = running
                     # mpv not running: back off 1s -> 2 -> 4 -> 5s instead of reconnecting every tick
-                    delay = self._watch_interval if st.get("running") else min(5.0, max(delay, self._watch_interval) * 2)
+                    delay = self._watch_interval if running else min(5.0, max(delay, self._watch_interval) * 2)
                     fp = self._fingerprint(st)
                     if fp != last:
                         last = fp
                         self.emit({"event": "status", "ok": True, **st})
                 except Exception as exc:
                     failures += 1
-                    delay = min(10.0, self._watch_interval * (2 ** min(failures, 4)))
-                    busy = "no response" in str(exc)  # mpv is busy (e.g. resolving a URL), not dead
-                    (log.debug if busy and failures > 1 else log.warning)("watch poll failed (%d)%s: %s", failures, " [busy]" if busy else "", exc)
-                    if failures == 1:
-                        last = None
-                        if busy:
-                            self.emit({"event": "status", "ok": True, "running": True, "busy": True})
-                        else:
+                    busy = "no response" in str(exc)  # pipe accepted the connection but mpv did not answer
+                    last = None
+                    if busy:
+                        now = time.time()
+                        busy_since = busy_since or now
+                        age = now - busy_since
+                        delay = min(2.0, self._watch_interval * 2)
+                        self._drop_client()
+                        if age < BUSY_TIMEOUT:
+                            (log.debug if failures > 1 else log.warning)("watch poll failed (%d) [busy %.0fs]: %s", failures, age, exc)
+                            self.emit({"event": "status", "ok": True, "running": True, "busy": True, "busy_seconds": round(age)})
+                        elif not unresponsive_sent:
+                            unresponsive_sent = True
+                            pids = []
+                            try:
+                                pids = self._owner_pids(self.mpv(self._watch_msg))
+                            except Exception:
+                                pass
+                            log.warning("mpv NOT RESPONDING for %.0fs (pipe open, no reply); owner pids=%s", age, pids)
+                            self.emit({"event": "status", "ok": True, "running": False, "unresponsive": True, "busy_seconds": round(age),
+                                       "error": "mpv is not responding (no reply for %.0fs). Click Restart mpv, or run: taskkill /IM mpv.exe /F" % age})
+                    else:
+                        delay = min(10.0, self._watch_interval * (2 ** min(failures, 4)))
+                        log.warning("watch poll failed (%d): %s", failures, exc)
+                        if failures == 1:
                             self.emit({"event": "status", "ok": True, "running": False, "error": str(exc)})
             else:
                 delay = 30.0  # parked until op_watch kicks us; no polling
@@ -811,8 +1037,8 @@ def main() -> int:
     if raw:
         root = Path(raw).expanduser()
     path = setup_logging(root, debug=bool(cfg.get("debug")))
-    log.info("host %s starting: python=%s (%s) platform=%s medeia=%s log=%s",
-             HOST_VERSION, sys.executable, sys.version.split()[0], sys.platform, root, path)
+    log.info("host %s starting: pid=%s ppid=%s python=%s (%s) platform=%s medeia=%s log=%s",
+             HOST_VERSION, os.getpid(), os.getppid(), sys.executable, sys.version.split()[0], sys.platform, root, path)
     try:
         code = serve(sys.stdin.buffer, real_out, Host(cfg))
     except Exception:
