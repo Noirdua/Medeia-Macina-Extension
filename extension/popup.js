@@ -139,6 +139,43 @@ $('volume').onchange = () => control('volume', { value: Number($('volume').value
 $('search-form').onsubmit = search
 $('play-all').onclick = (e) => { e.preventDefault(); play(results, 'replace') }
 $('queue-all').onclick = (e) => { e.preventDefault(); play(results, 'append') }
+async function currentTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  return tab || {}
+}
+
+async function pollJob(pid, started = Date.now()) {
+  const r = await callHost('job', { pid })
+  if (!handle(r)) return
+  if (r.state === 'completed') {
+    $('job').textContent = `Saved to Hydrus ${settings.hydrusInstance}.`
+    return
+  }
+  if (r.state === 'failed') {
+    $('job').textContent = `Send failed: ${r.error || 'exit ' + r.exit_code} (see ${r.log})`
+    return
+  }
+  const secs = Math.round((Date.now() - started) / 1000)
+  $('job').textContent = `Sending… ${secs}s`
+  if (secs < 900) setTimeout(() => pollJob(pid, started), 1500)
+}
+
+$('play-page').onclick = async () => {
+  const tab = await currentTab()
+  if (!tab.url) return showError('No page URL')
+  handle(await callHost('play', { items: [{ url: tab.url, title: tab.title || '' }], mode: 'replace' }))
+  setTimeout(refresh, 1500)
+}
+$('send-page').onclick = async () => {
+  const tab = await currentTab()
+  if (!tab.url) return showError('No page URL')
+  const r = await callHost('send_to_hydrus', {
+    url: tab.url,
+    instance: settings.hydrusInstance || 'rpi',
+    notify: { success_text: `Saved to Hydrus ${settings.hydrusInstance}`, failure_text: 'Send to Hydrus failed' },
+  })
+  if (handle(r)) pollJob(r.pid)
+}
 $('open-options').onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage() }
 
 ;(async () => {

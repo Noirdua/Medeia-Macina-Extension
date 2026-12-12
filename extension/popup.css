@@ -18,3 +18,5 @@ input { background: #26262f; color: #eee; border: 1px solid #444; border-radius:
 #results .meta div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #playlist { max-height: 160px; overflow-y: auto; padding-left: 20px; }
 #playlist li.current { color: #b9a3ff; font-weight: 600; }
+.page-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+#job { width: 100%; }
