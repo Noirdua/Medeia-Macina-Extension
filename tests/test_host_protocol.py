@@ -253,11 +253,13 @@ class FakePH:
     def __init__(self, result):
         self.result = result
         self.urls = []
+        self.payloads = []
         self._HELPER_SEND = None
 
     def _run_op(self, op, payload):
         assert op == "ytdlp-resolve"
         self.urls.append(payload["url"])
+        self.payloads.append(dict(payload))
         if self.result.get("success"):
             assert self._HELPER_SEND(["loadfile", "https://googlevideo/x", "replace", -1, {"ytdl": "no"}], "load")
         return self.result
@@ -319,13 +321,18 @@ def test_youtube_resolver_crash_is_reported(tmp_path):
     assert ev["ok"] is False and "yt_dlp import failed" in ev["error"]
 
 
-def test_append_and_non_youtube_use_plain_loadfile(tmp_path):
+def test_non_page_items_use_plain_loadfile_and_queue_resolves_pages(tmp_path):
     host, mpv, _ = make_host(tmp_path)
     host._ph = FakePH({"success": True})
-    host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": YT}]})
+    events = collect_events(host)
     host.handle({"id": 2, "op": "play", "items": [{"url": "http://h/a.mp3"}]})
-    assert [c[1] for c in mpv.sent if c[0] == "loadfile"] == [YT, "http://h/a.mp3"]
+    assert [c[1] for c in mpv.sent if c[0] == "loadfile"] == ["http://h/a.mp3"]
     assert host._ph.urls == []
+    # queued YouTube page: resolved by Medeia's resolver (not mpv's own ytdl hook), told to append
+    host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": YT}]})
+    ev = wait_event(events, "play-result")
+    assert ev["ok"] and ev["queued"] is True
+    assert host._ph.urls == [YT] and host._ph.payloads[-1]["append"] is True
 
 
 def test_mpv_start_gets_log_file_and_python_script_opts(tmp_path):
@@ -622,3 +629,115 @@ def test_get_logs_includes_helper_and_lua_logs(tmp_path):
     (root / "Log" / "medeia-mpv-lua.log").write_text("lua line\n")
     out = host.handle({"id": 1, "op": "get_logs"})
     assert "NOT answering" in out["helper_log"] and "lua line" in out["lua_log"]
+
+
+
+# ---- v0.4.0: quality/format, start time, queue semantics, volume, domain list --------------------
+
+def test_format_start_and_resolve_flag_reach_the_resolver(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    host._ph = FakePH({"success": True})
+    events = collect_events(host)
+    fmt = "bv*[height<=720][vcodec^=avc1]+ba/b[height<=720]/b"
+    out = host.handle({"id": 1, "op": "play", "items": [{"url": "https://example.org/v/1", "resolve": True, "format": fmt, "start": 621}]})
+    assert out["ok"] and out["resolving"] == 1
+    wait_event(events, "play-result")
+    assert host._ph.payloads[-1] == {"url": "https://example.org/v/1", "format": fmt, "start": 621}
+
+
+def test_resolve_false_forces_direct_load_even_for_youtube_hosts_and_start_option(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    host._ph = FakePH({"success": True})
+    host.handle({"id": 1, "op": "play", "items": [{"url": "https://h/a.mp3", "resolve": False, "start": 90, "title": "T"}]})
+    load = [c for c in mpv.sent if c[0] == "loadfile"][0]
+    assert load[1] == "https://h/a.mp3" and "start=90" in load[-1] and "force-media-title=T" in load[-1]
+    assert host._ph.urls == []
+
+
+def test_global_format_applies_to_resolved_items(tmp_path):
+    host, _, _ = make_host(tmp_path)
+    host._ph = FakePH({"success": True})
+    events = collect_events(host)
+    host.handle({"id": 1, "op": "play", "format": "bestaudio/best", "items": [{"url": YT}]})
+    wait_event(events, "play-result")
+    assert host._ph.payloads[-1]["format"] == "bestaudio/best"
+
+
+def test_queue_when_nothing_is_playing_just_plays(tmp_path):
+    mpv = FakeMpv()
+    mpv.props["idle-active"] = True
+    host, _, _ = make_host(tmp_path, mpv)
+    out = host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": "http://h/a.mp3"}]})
+    assert out["ok"] and out["queued"] is False
+    assert [c[2] for c in mpv.sent if c[0] == "loadfile"] == ["replace"]
+    mpv2 = FakeMpv()
+    mpv2.props["path"] = "C:\\Medeia\\plugins\\mpv\\splash.png"
+    host2, _, _ = make_host(tmp_path / "b", mpv2)
+    assert host2.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": "http://h/a.mp3"}]})["queued"] is False
+
+
+def test_queue_while_playing_appends(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    out = host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": "http://h/a.mp3"}, {"url": "http://h/b.mp3"}]})
+    assert out["queued"] is True
+    assert [c[2] for c in mpv.sent if c[0] == "loadfile"] == ["append-play", "append-play"]
+    assert ["set_property", "pause", False] not in mpv.sent
+
+
+def test_replace_with_resolve_first_then_direct_items_do_not_race(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    host._ph = FakePH({"success": True})
+    host.handle({"id": 1, "op": "play", "items": [{"url": YT}, {"url": "http://h/b.mp3"}]})
+    # the second item must not replace what the resolver is about to load
+    assert [c[2] for c in mpv.sent if c[0] == "loadfile" and c[1] == "http://h/b.mp3"] == ["append-play"]
+
+
+def test_remembered_volume_is_applied_on_play(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    assert host.handle({"id": 1, "op": "play", "volume": 42, "items": [{"url": "http://h/a.mp3"}]})["ok"]
+    assert ["set_property", "volume", 42.0] in mpv.sent
+    mpv.sent.clear()
+    host.handle({"id": 2, "op": "play", "volume": 999, "items": [{"url": "http://h/a.mp3"}]})
+    assert ["set_property", "volume", 130.0] in mpv.sent
+    mpv.sent.clear()
+    host.handle({"id": 3, "op": "play", "items": [{"url": "http://h/a.mp3"}]})
+    assert not any(c[:2] == ["set_property", "volume"] for c in mpv.sent)
+
+
+def test_start_time_fallback_seeks_when_plugin_ignored_it(tmp_path):
+    import time as _t
+
+    host, mpv, _ = make_host(tmp_path)
+    mpv.props["time-pos"] = 0.8
+    host._post_play_check({}, "ytdlp", 0, start=621)
+    end = _t.time() + 6
+    while _t.time() < end and not any(c[0] == "seek" for c in mpv.sent):
+        _t.sleep(0.05)
+    host.shutdown()
+    assert ["seek", 621, "absolute"] in mpv.sent
+    # honoured by the plugin: playing already near the start -> no seek
+    host2, mpv2, _ = make_host(tmp_path / "b")
+    mpv2.props["time-pos"] = 620.5
+    host2._post_play_check({}, "ytdlp", 0, start=621)
+    _t.sleep(2.0)
+    host2.shutdown()
+    assert not any(c[0] == "seek" for c in mpv2.sent)
+
+
+def test_ytdlp_domains_op_returns_a_sanitized_sorted_list(tmp_path):
+    host, _, _ = make_host(tmp_path)
+    host._domains_provider = lambda: ["youtube.com", "Vimeo.com", "1.html", "bad domain", "", None, "youtube.com", "tiktok.com"]
+    out = host.handle({"id": 1, "op": "ytdlp_domains"})
+    assert out["ok"] and out["domains"] == ["1.html", "tiktok.com", "vimeo.com", "youtube.com"] and out["count"] == 4
+    host._domains_provider = lambda: []
+    out = host.handle({"id": 2, "op": "ytdlp_domains"})
+    assert not out["ok"] and "no domains" in out["error"]
+
+
+def test_queue_onto_a_just_started_mpv_with_no_path_yet_plays(tmp_path):
+    mpv = FakeMpv()
+    mpv.props.pop("path", None)
+    host, _, _ = make_host(tmp_path, mpv)
+    out = host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": "http://h/a.mp3"}]})
+    assert out["queued"] is False
+    assert [c[2] for c in mpv.sent if c[0] == "loadfile"] == ["replace"]

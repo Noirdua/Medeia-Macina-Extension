@@ -74,6 +74,25 @@ python scripts/measure_host.py spawn|port|idle [secs]   # host CPU / spawns per 
 npm run build         # dist/medeia-macina-extension.zip
 ```
 
+## The toolbar icon, quality and shortcuts (v0.4.0)
+
+**The icon tells you if the page can be played.** On a page yt-dlp or mpv can play, the toolbar icon is coloured with a green badge dot and the tooltip says e.g. *Play in mpv (YouTube)*. Everywhere else it is grey, with no badge, and the tooltip says *Medeia Macina*.
+
+- Matching is **local and cheap**: a set lookup against a cached list of the sites yt-dlp supports (about 3,800), plus a built-in list (YouTube, youtu.be, YouTube Music, Vimeo, SoundCloud, Twitch, Bandcamp, X/Twitter, Reddit, TikTok, Dailymotion, Instagram, Facebook, Google Drive, and more) and direct media files (.mp4, .mkv, .webm, .mp3, .flac, .m3u8 …). It never starts the native host when you switch tabs or navigate.
+- It is **smarter than the domain**: on YouTube the icon lights up for `/watch`, `/shorts`, `/live`, `/embed` and `/playlist`, not for the home page, search results or channel pages. Twitch, Reddit, X, TikTok, Instagram, SoundCloud, Bandcamp and Vimeo have similar rules; any other yt-dlp site lights up on pages that are not its front page.
+- The site list is fetched **once** from Medeia (the `ytdlp_domains` host op, one short host run), cached in `chrome.storage.local`, and refreshed on install/update, from **Settings → Refresh yt-dlp site list**, or opportunistically at most once a day (when you use the popup, a shortcut or a menu; there are no timers or alarms). If the host is missing the built-in list keeps working.
+- The icon is repainted on tab switch and on URL changes only. The `tabs` permission is what lets the extension read the tab URL for this; the URL is matched locally and never sent anywhere.
+
+**Quality.** Settings → *Default quality*: Best, 2160p, 1440p, 1080p, 720p, 480p, 360p, Audio only. The popup has a one-off override for the current play. Choices up to 1080p prefer H.264 (avc1) so mpv can hardware-decode, then any codec at that height, then the best single file; 1440p and 2160p take what the site has (YouTube only offers VP9/AV1 there). Best is `bv*+ba/b`, Audio only is `bestaudio/best`. The old **audioOnly** setting was a *Hydrus search filter*, not a playback option; it is migrated to **searchAudioOnly** (same value) and the popup turns it on by default when the quality is Audio only.
+
+**Shortcuts** (rebind at `edge://extensions/shortcuts`): **Alt+Shift+P** plays the current page, **Alt+Shift+Q** queues it.
+
+**Right-click menus.** *Play in mpv* and *Queue in mpv* appear on links and pages only when they are playable (matched with the same cached site list); *Send to Hydrus* stays everywhere.
+
+**Other options.** *Default play mode* (replace or queue) for the Play button, menu and shortcut. *Remember volume* applies the volume you set in the popup to new plays. A `&t=621s` / `?t=1h2m3s` / `#t=30` start time in the URL is honoured. Queueing while nothing is playing just plays.
+
+**Not done (on purpose):** per-site quality profiles, subtitle/language choices, sponsorblock, playlists expansion in the popup, and detecting playable `<video>` elements inside arbitrary pages (that needs content scripts and broad host permissions).
+
 ## "mpv opens but the video never starts"
 
 1. Open **Settings → Bug report → Download log**; the report now includes the mpv log (`Log\mpv-extension.log`) and the host's `play ...`, `ytdlp resolve ...`, `mpv pid=... argv=...`, `post-play check` lines.

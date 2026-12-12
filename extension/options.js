@@ -2,6 +2,8 @@ import { callOnce, getSettings } from './lib/native.js'
 import { readRing, clearRing, logError, logInfo, setDebug } from './lib/log.js'
 import { buildReport } from './lib/report.js'
 import { HydrusClient, baseUrl, loopbackWarning } from './lib/hydrus.js'
+import { QUALITIES } from './lib/quality.js'
+import { loadCache } from './lib/domains.js'
 
 const FIELDS = ['hydrusUrl', 'hydrusKey', 'hydrusInstance', 'medeiaPath', 'pythonPath']
 const $ = (id) => document.getElementById(id)
@@ -19,12 +21,17 @@ async function originPermission(url) {
 $('save').onclick = async () => {
   const data = {}
   for (const f of FIELDS) data[f] = $(f).value.trim()
-  data.audioOnly = $('audioOnly').checked
+  data.searchAudioOnly = $('searchAudioOnly').checked
+  data.quality = $('quality').value
+  data.defaultMode = $('defaultMode').value
+  data.rememberVolume = $('rememberVolume').checked
+  if (!data.rememberVolume) data.volume = null
   data.debug = $('debug').checked
   setDebug(data.debug)
   data.hydrusUrl = baseUrl(data.hydrusUrl)
   const granted = data.hydrusUrl ? await originPermission(data.hydrusUrl) : true
   await chrome.storage.local.set(data)
+  await chrome.storage.local.remove('audioOnly')
   say(granted ? 'Saved.' : 'Saved, but site access to the Hydrus URL was not granted; search will fail.')
 }
 
@@ -72,10 +79,30 @@ $('test').onclick = async () => {
 ;(async () => {
   const s = await getSettings()
   for (const f of FIELDS) $(f).value = s[f] || ''
-  $('audioOnly').checked = s.audioOnly !== false
+  $('searchAudioOnly').checked = s.searchAudioOnly !== false
+  $('quality').replaceChildren(...QUALITIES.map((q) => new Option(q.label, q.id)))
+  $('quality').value = s.quality
+  $('defaultMode').value = s.defaultMode
+  $('rememberVolume').checked = s.rememberVolume
+  showSites()
   $('debug').checked = !!s.debug
   setDebug(s.debug)
 })()
+
+async function showSites() {
+  const c = await loadCache()
+  const when = c.at ? new Date(c.at).toLocaleString() : 'never'
+  $('sites-status').textContent = c.domains.length
+    ? `${c.domains.length} sites cached (yt-dlp ${c.version || '?'}), updated ${when}`
+    : `using the built-in list only (not fetched yet${c.error ? ': ' + c.error : ''})`
+}
+
+$('refresh-sites').onclick = async () => {
+  $('sites-status').textContent = 'Asking Medeia for the yt-dlp site list…'
+  const r = await chrome.runtime.sendMessage({ type: 'refresh-domains' })
+  await showSites()
+  if (!r || !r.ok) $('sites-status').textContent += `  (refresh failed: ${(r && r.error) || 'no reply'})`
+}
 
 async function collectReport() {
   const s = await getSettings()
@@ -84,7 +111,7 @@ async function collectReport() {
   return buildReport({
     manifest: chrome.runtime.getManifest(),
     userAgent: navigator.userAgent,
-    settings: s,
+    settings: { ...s, ytdlpSites: { cached: (await loadCache()).domains.length, updated: (await loadCache()).at || 'never', error: (await loadCache()).error || '' } },
     ring,
     host: host.ok ? host : null,
     hostError: host.ok ? '' : host.error,
