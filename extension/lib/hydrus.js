@@ -1,4 +1,6 @@
 // Minimal Hydrus client API helpers (pure; unit-tested with node --test).
+import { redact as redactSecrets } from './redact.js'
+
 export const ACCESS_KEY_PARAM = 'Hydrus-Client-API-Access-Key'
 
 export function baseUrl(url) {
@@ -31,9 +33,7 @@ export function thumbnailUrl(cfg, fileId) {
   return apiUrl(cfg, '/get_files/thumbnail', { file_id: String(fileId) }, true)
 }
 
-export function redact(text) {
-  return String(text || '').replace(/(Hydrus-Client-API-Access-Key=)[^&\s]+/gi, '$1REDACTED')
-}
+export const redact = redactSecrets
 
 function allTags(meta) {
   const out = new Set()
@@ -69,19 +69,30 @@ export function displayTitle(f) {
 }
 
 export class HydrusClient {
-  constructor(cfg, fetchImpl = globalThis.fetch.bind(globalThis)) {
+  // onLog(level, message): optional hook for request timings (debug) and failures (error)
+  constructor(cfg, fetchImpl = globalThis.fetch.bind(globalThis), onLog = () => {}) {
     this.cfg = cfg
     this.fetch = fetchImpl
+    this.onLog = onLog
   }
 
   async get(path, params) {
-    const res = await this.fetch(apiUrl(this.cfg, path, params), {
-      headers: { [ACCESS_KEY_PARAM]: this.cfg.hydrusKey || '' },
-    })
+    const t0 = Date.now()
+    let res
+    try {
+      res = await this.fetch(apiUrl(this.cfg, path, params), {
+        headers: { [ACCESS_KEY_PARAM]: this.cfg.hydrusKey || '' },
+      })
+    } catch (e) {
+      this.onLog('error', `Hydrus ${path} network error after ${Date.now() - t0}ms: ${redact(e && e.message)}`)
+      throw e
+    }
     if (!res.ok) {
       const body = await res.text().catch(() => '')
-      throw new Error(`Hydrus ${path} failed (${res.status}) ${body.slice(0, 200)}`)
+      this.onLog('error', `Hydrus ${path} HTTP ${res.status} after ${Date.now() - t0}ms: ${redact(body.slice(0, 200))}`)
+      throw new Error(`Hydrus ${path} failed (${res.status}) ${redact(body.slice(0, 200))}`)
     }
+    this.onLog('debug', `Hydrus ${path} ok ${Date.now() - t0}ms`)
     return res.json()
   }
 

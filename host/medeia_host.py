@@ -13,16 +13,24 @@ base CLI's one-shot ``pipeline`` entry for Medeia commands (``file -add``...).
 from __future__ import annotations
 
 import json
+import logging
+import logging.handlers
 import os
+import re
 import struct
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.1.0"
+HOST_VERSION = "0.2.0"
+LOG_NAME = "medeia-extension-host.log"
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUPS = 2  # 1 MB x 3 files
 MAX_MESSAGE = 1024 * 1024  # browser -> host limit is 4 GB, host -> browser 1 MB
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "host_config.json"
@@ -78,19 +86,94 @@ def load_config() -> Dict[str, Any]:
         return {}
 
 
+_SECRET_PATTERNS = [
+    # query string / header / "key": "value" forms of the Hydrus access key
+    re.compile(r"(Hydrus-Client-API-Access-Key\s*[=:]\s*)[^&\s\"',}]+", re.I),
+    re.compile(r"(\"?(?:hydrusKey|hydrus_key|access_key|accessKey|api_key|apikey)\"?\s*[:=]\s*\"?)[^&\s\"',}]+", re.I),
+]
+
+
 def redact(text: Any) -> Any:
-    """Never echo Hydrus access keys back (titles/paths can carry them)."""
+    """Never echo (or log) Hydrus access keys; titles/paths/urls can carry them."""
     if not isinstance(text, str):
         return text
-    import re
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub(r"\1REDACTED", text)
+    return text
 
-    return re.sub(r"(Hydrus-Client-API-Access-Key=)[^&\s]+", r"\1REDACTED", text, flags=re.I)
+
+class _RedactFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = redact(record.getMessage())
+            record.args = ()
+            if record.exc_info:
+                record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
+                record.exc_info = None
+        except Exception:
+            pass
+        return True
+
+
+log = logging.getLogger("medeia_host")
+log.propagate = False
+
+
+def log_path_for(root: Optional[Path]) -> Path:
+    if root is not None:
+        return Path(root) / "Log" / LOG_NAME
+    return HERE / LOG_NAME
+
+
+def setup_logging(root: Optional[Path], debug: bool = False) -> Path:
+    """Rotating log in <Medeia>/Log (falls back to the host folder). Idempotent."""
+    path = log_path_for(root)
+    for h in list(log.handlers):
+        log.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler: logging.Handler = logging.handlers.RotatingFileHandler(
+            str(path), maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    except Exception:
+        path = HERE / LOG_NAME
+        try:
+            handler = logging.handlers.RotatingFileHandler(
+                str(path), maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+        except Exception:
+            handler = logging.NullHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
+    handler.addFilter(_RedactFilter())
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG if debug else logging.INFO)
+    return path
+
+
+def tail_file(path: Path, max_bytes: int = 60000) -> str:
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            data = f.read()
+        text = data.decode("utf-8", errors="replace")
+        if size > max_bytes:
+            text = text.split("\n", 1)[-1]
+        return redact(text)
+    except Exception:
+        return ""
 
 
 def quote_arg(value: str) -> str:
     """Quote a value for a Medeia pipeline string (double quotes, no escapes)."""
     text = str(value or "").replace('"', "%22").replace("\r", " ").replace("\n", " ")
     return '"' + text + '"'
+
+
+STATUS_PROPS = ("media-title", "path", "pause", "time-pos", "duration", "volume", "playlist-pos", "idle-active")
 
 
 class Host:
@@ -100,6 +183,14 @@ class Host:
         self._mpv_factory = mpv_factory
         self._popen = popen
         self._mpv = None
+        self.emit: Callable[[Dict[str, Any]], None] = lambda obj: None  # set by serve()
+        self._stop = threading.Event()
+        self._kick = threading.Event()
+        self._watch_thread: Optional[threading.Thread] = None
+        self._watching = False
+        self._client = None  # persistent mpv IPC connection used by the watcher
+        self._rid = 1000
+        self.debug = False
 
     # -- settings ----------------------------------------------------------
     def medeia_root(self, msg: Dict[str, Any]) -> Path:
@@ -127,6 +218,7 @@ class Host:
             return self._mpv
         root = self.medeia_root(msg)
         self._import_medeia(root)
+        t0 = time.time()
         try:
             from PluginCore.registry import import_plugin_module  # type: ignore
         except Exception as exc:
@@ -135,15 +227,40 @@ class Host:
         if mod is None:
             raise HostError("Medeia mpv plugin not installed (expected %s)" % (root / "plugins" / "mpv"))
         try:
-            self._mpv = mod.MPV()
+            # check_mpv=False: don't run `mpv --version` on every host start.
+            self._mpv = mod.MPV(check_mpv=False)
         except Exception as exc:
             raise HostError("mpv unavailable: %s" % exc)
+        self._mpv_mod = mod
+        log.info("imported Medeia mpv plugin from %s in %.2fs", root, time.time() - t0)
         return self._mpv
+
+    def reachable(self, mpv: Any) -> bool:
+        """Cheap 'is mpv listening' (one connect; no Windows process listing)."""
+        client_factory = getattr(mpv, "client", None)
+        if client_factory is None:
+            return bool(mpv.is_running())
+        c = client_factory(silent=True)
+        try:
+            return bool(c.connect())
+        except Exception:
+            return False
+        finally:
+            try:
+                c.disconnect()
+            except Exception:
+                pass
 
     def ensure_running(self, msg: Dict[str, Any]):
         mpv = self.mpv(msg)
         if mpv.is_running():
             return mpv
+        mod = getattr(self, "_mpv_mod", None)
+        if mod is not None and hasattr(mod, "_check_mpv_availability"):
+            ok, reason = mod._check_mpv_availability()
+            if not ok:
+                raise HostError("mpv unavailable: %s" % reason)
+        log.info("starting mpv")
         mpv.start()
         if not mpv.wait_for_ipc(retries=50, delay_seconds=0.2):
             raise HostError("mpv started but its IPC pipe did not come up")
@@ -157,13 +274,13 @@ class Host:
 
     # -- ops -----------------------------------------------------------------
     def op_ping(self, msg):
-        info = {"version": HOST_VERSION, "python": sys.executable}
+        info = {"version": HOST_VERSION, "python": sys.executable, "log": str(self.log_file(msg))}
         try:
             info["medeia_path"] = str(self.medeia_root(msg))
         except HostError as exc:
             info["medeia_error"] = str(exc)
         try:
-            info["mpv_running"] = bool(self.mpv(msg).is_running())
+            info["mpv_running"] = self.reachable(self.mpv(msg))
         except HostError as exc:
             info["mpv_running"] = False
             info["mpv_error"] = str(exc)
@@ -201,6 +318,7 @@ class Host:
                 self.command(mpv, "set_property", "pause", False)
             except HostError:
                 pass
+        self._kick.set()
         return {"loaded": loaded}
 
     CONTROL = {
@@ -222,24 +340,134 @@ class Host:
         if fn is None:
             raise HostError("unknown control action: %s" % action)
         mpv = self.mpv(msg)
-        if not mpv.is_running():
+        if not self.reachable(mpv):
             raise HostError("mpv is not running")
         fn(self, mpv, msg)
+        self._kick.set()
         return {"action": action}
 
-    def op_status(self, msg):
-        mpv = self.mpv(msg)
-        if not mpv.is_running():
-            return {"running": False}
-        out: Dict[str, Any] = {"running": True}
-        for prop in ("media-title", "path", "pause", "time-pos", "duration", "volume", "playlist-pos", "idle-active"):
-            out[prop.replace("-", "_")] = redact(mpv.get_property(prop, None))
-        playlist = mpv.get_playlist(silent=True) or []
-        out["playlist"] = [
+    # -- status: one snapshot over one connection ---------------------------
+    def _next_rid(self) -> int:
+        self._rid += 1
+        return self._rid
+
+    def _get(self, client: Any, prop: str) -> Any:
+        resp = client.send_command({"command": ["get_property", prop], "request_id": self._next_rid()})
+        if resp is None:
+            raise ConnectionError("no response for %s" % prop)
+        return resp.get("data") if resp.get("error") == "success" else None
+
+    def _playlist_view(self, playlist: Any) -> List[Dict[str, Any]]:
+        return [
             {"title": redact(str(e.get("title") or e.get("filename") or "")), "current": bool(e.get("current"))}
-            for e in playlist[:200] if isinstance(e, dict)
+            for e in (playlist or [])[:200] if isinstance(e, dict)
         ]
-        return out
+
+    def snapshot(self, msg: Dict[str, Any], persistent: bool = False) -> Dict[str, Any]:
+        mpv = self.mpv(msg)
+        client_factory = getattr(mpv, "client", None)
+        if client_factory is None:  # test doubles
+            if not mpv.is_running():
+                return {"running": False}
+            out: Dict[str, Any] = {"running": True}
+            for prop in STATUS_PROPS:
+                out[prop.replace("-", "_")] = redact(mpv.get_property(prop, None))
+            out["playlist"] = self._playlist_view(mpv.get_playlist(silent=True))
+            return out
+        client = self._client if persistent else None
+        if client is None:
+            client = client_factory(silent=True)
+            if not client.connect():
+                return {"running": False}
+            if persistent:
+                self._client = client
+        try:
+            out = {"running": True}
+            for prop in STATUS_PROPS:
+                out[prop.replace("-", "_")] = redact(self._get(client, prop))
+            out["playlist"] = self._playlist_view(self._get(client, "playlist"))
+            return out
+        except Exception:
+            self._drop_client()
+            raise
+        finally:
+            if not persistent:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+
+    def _drop_client(self) -> None:
+        c, self._client = self._client, None
+        if c is not None:
+            try:
+                c.disconnect()
+            except Exception:
+                pass
+
+    def op_status(self, msg):
+        return self.snapshot(msg)
+
+    # -- watcher: pushes status only while the popup asked for it ----------
+    @staticmethod
+    def _fingerprint(st: Dict[str, Any]):
+        t = st.get("time_pos")
+        return (st.get("running"), st.get("media_title"), st.get("pause"), int(t) if isinstance(t, (int, float)) else None,
+                st.get("duration"), st.get("volume"), st.get("playlist_pos"), json.dumps(st.get("playlist"), sort_keys=True))
+
+    def op_watch(self, msg):
+        interval = max(0.5, min(10.0, float(msg.get("interval") or 1.0)))
+        self._watch_msg = dict(msg)
+        self._watch_interval = interval
+        self._watching = True
+        if self._watch_thread is None or not self._watch_thread.is_alive():
+            self._watch_thread = threading.Thread(target=self._watch_loop, name="mpv-watch", daemon=True)
+            self._watch_thread.start()
+        self._kick.set()
+        return {"watching": True, "interval": interval}
+
+    def op_unwatch(self, msg):
+        self._watching = False
+        self._drop_client()
+        return {"watching": False}
+
+    def _watch_loop(self) -> None:
+        last = None
+        failures = 0
+        delay = self._watch_interval
+        log.info("watch started (interval %.1fs)", self._watch_interval)
+        while not self._stop.is_set():
+            if self._watching:
+                try:
+                    st = self.snapshot(self._watch_msg, persistent=True)
+                    failures = 0
+                    # mpv not running: back off 1s -> 2 -> 4 -> 5s instead of reconnecting every tick
+                    delay = self._watch_interval if st.get("running") else min(5.0, max(delay, self._watch_interval) * 2)
+                    fp = self._fingerprint(st)
+                    if fp != last:
+                        last = fp
+                        self.emit({"event": "status", "ok": True, **st})
+                except Exception as exc:
+                    failures += 1
+                    delay = min(10.0, self._watch_interval * (2 ** min(failures, 4)))
+                    log.warning("watch poll failed (%d): %s", failures, exc)
+                    if failures == 1:
+                        last = None
+                        self.emit({"event": "status", "ok": True, "running": False, "error": str(exc)})
+            else:
+                delay = 30.0  # parked until op_watch kicks us; no polling
+            self._kick.wait(delay)
+            self._kick.clear()
+        self._drop_client()
+        log.info("watch stopped")
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self._kick.set()
+        t = self._watch_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3)
+        self._drop_client()
 
     def op_pipeline(self, msg):
         command = str(msg.get("command") or "").strip()
@@ -257,6 +485,7 @@ class Host:
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         proc = self._popen(args, **kwargs)
+        log.info("started one-shot pid=%s: %s", proc.pid, command)
         return {"pid": proc.pid, "log_glob": "Log/medeia-oneshot-*-%d.log" % proc.pid}
 
     def op_job(self, msg):
@@ -280,32 +509,91 @@ class Host:
         command = "file -download -url %s | file -add -plugin hydrusnetwork -instance %s" % (quote_arg(url), quote_arg(instance))
         return self.op_pipeline({**msg, "command": command, "kind": "browser-send-to-hydrus"})
 
+    # -- logging ops ----------------------------------------------------------
+    def log_file(self, msg: Dict[str, Any]) -> Path:
+        try:
+            return log_path_for(self.medeia_root(msg))
+        except HostError:
+            return log_path_for(None)
+
+    def op_set_debug(self, msg):
+        self.debug = bool(msg.get("debug"))
+        log.setLevel(logging.DEBUG if self.debug else logging.INFO)
+        log.info("debug logging %s", "on" if self.debug else "off")
+        return {"debug": self.debug}
+
+    def op_get_logs(self, msg):
+        """Tail of the host log + newest one-shot log, redacted (for bug reports)."""
+        max_bytes = max(1000, min(200000, int(msg.get("max_bytes") or 60000)))
+        out: Dict[str, Any] = {"host_version": HOST_VERSION, "python": sys.version, "executable": sys.executable,
+                               "platform": sys.platform}
+        path = self.log_file(msg)
+        out["host_log_path"] = str(path)
+        out["host_log"] = tail_file(path, max_bytes)
+        try:
+            root = self.medeia_root(msg)
+            out["medeia_path"] = str(root)
+            logs = sorted((root / "Log").glob("medeia-oneshot-*.log"), key=lambda p: p.stat().st_mtime)
+            if logs:
+                out["oneshot_log_path"] = str(logs[-1])
+                out["oneshot_log"] = tail_file(logs[-1], max_bytes)
+        except HostError as exc:
+            out["medeia_error"] = str(exc)
+        return out
+
+    QUIET_OPS = {"status", "job", "watch", "unwatch"}
+
     def handle(self, msg: Dict[str, Any]) -> Dict[str, Any]:
         rid = msg.get("id")
         op = str(msg.get("op") or "")
         fn = getattr(self, "op_" + op, None) if op.isidentifier() else None
         if fn is None:
+            log.warning("unknown op %r", op)
             return {"id": rid, "ok": False, "error": "unknown op: %s" % op}
+        t0 = time.time()
+        quiet = op in self.QUIET_OPS
         try:
             result = fn(msg) or {}
+            (log.debug if quiet else log.info)("op=%s ok %.0fms", op, (time.time() - t0) * 1000)
             return {"id": rid, "ok": True, **result}
         except HostError as exc:
+            log.warning("op=%s failed %.0fms: %s", op, (time.time() - t0) * 1000, exc)
             return {"id": rid, "ok": False, "error": str(exc)}
         except Exception as exc:  # keep the host alive
+            log.error("op=%s crashed %.0fms\n%s", op, (time.time() - t0) * 1000, traceback.format_exc())
             return {"id": rid, "ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
 
 
 def serve(stdin: BinaryIO, stdout: BinaryIO, host: Optional[Host] = None) -> int:
+    """Blocking read loop. Returns on EOF (browser closed the port) or a bad frame."""
     host = host or Host()
-    while True:
-        try:
-            msg = read_message(stdin)
-        except Exception as exc:
-            write_message(stdout, {"id": None, "ok": False, "error": "bad message: %s" % exc})
-            return 1
-        if msg is None:
-            return 0
-        write_message(stdout, host.handle(msg))
+    lock = threading.Lock()
+
+    def emit(obj: Dict[str, Any]) -> None:
+        with lock:
+            try:
+                write_message(stdout, obj)
+            except Exception as exc:  # browser went away
+                log.info("write failed (%s); stopping", exc)
+                host._stop.set()
+
+    host.emit = emit
+    try:
+        while True:
+            try:
+                msg = read_message(stdin)
+            except Exception as exc:
+                log.warning("bad message: %s", exc)
+                emit({"id": None, "ok": False, "error": "bad message: %s" % exc})
+                return 1
+            if msg is None:
+                log.info("browser disconnected (EOF); exiting")
+                return 0
+            emit(host.handle(msg))
+            if host._stop.is_set():
+                return 0
+    finally:
+        host.shutdown()
 
 
 def main() -> int:
@@ -317,7 +605,21 @@ def main() -> int:
 
         msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
         msvcrt.setmode(real_out.fileno(), os.O_BINARY)
-    return serve(sys.stdin.buffer, real_out)
+    cfg = load_config()
+    root = None
+    raw = str(cfg.get("medeia_path") or os.environ.get("MEDEIA_MACINA_ROOT") or "").strip()
+    if raw:
+        root = Path(raw).expanduser()
+    path = setup_logging(root, debug=bool(cfg.get("debug")))
+    log.info("host %s starting: python=%s (%s) platform=%s medeia=%s log=%s",
+             HOST_VERSION, sys.executable, sys.version.split()[0], sys.platform, root, path)
+    try:
+        code = serve(sys.stdin.buffer, real_out, Host(cfg))
+    except Exception:
+        log.error("host crashed\n%s", traceback.format_exc())
+        code = 1
+    log.info("host exit code=%s", code)
+    return code
 
 
 if __name__ == "__main__":

@@ -8,6 +8,10 @@ import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as hy from '../extension/lib/hydrus.js'
+import { redact, redactSettings } from '../extension/lib/redact.js'
+import { pushEntry, RING_MAX } from '../extension/lib/log.js'
+import { buildReport } from '../extension/lib/report.js'
+import { Bridge, backoffDelay, isHostMissing } from '../extension/lib/native.js'
 
 const EXT = join(dirname(fileURLToPath(import.meta.url)), '..', 'extension')
 const manifest = JSON.parse(readFileSync(join(EXT, 'manifest.json'), 'utf8'))
@@ -19,6 +23,8 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
+  assert.equal(manifest.version, '0.2.0')
+  assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {
     assert.ok(existsSync(join(EXT, f)), f)
@@ -88,4 +94,114 @@ test('HydrusClient sends the key header and batches metadata', async () => {
   assert.equal(seen[0].init.headers['Hydrus-Client-API-Access-Key'], 'k&y')
   const bad = new hy.HydrusClient(cfg, async () => ({ ok: false, status: 403, text: async () => 'nope' }))
   await assert.rejects(bad.verify(), /403/)
+})
+
+test('no timers, polling or per-call native spawns in the background script', () => {
+  const bg = readFileSync(join(EXT, 'background.js'), 'utf8')
+  for (const bad of ['setInterval', 'setTimeout', 'sendNativeMessage', 'chrome.alarms', 'connectNative']) {
+    assert.ok(!bg.includes(bad), `background.js must not use ${bad}`)
+  }
+  assert.ok(!manifest.permissions.includes('alarms'))
+})
+
+test('sendNativeMessage / setInterval are not used anywhere in the extension', () => {
+  for (const f of jsFiles(EXT)) {
+    const text = readFileSync(f, 'utf8').replace(/\/\/.*$/gm, '')
+    assert.ok(!text.includes('sendNativeMessage'), f)
+    assert.ok(!text.includes('setInterval'), f)
+  }
+})
+
+test('context menus are only created on install', () => {
+  const bg = readFileSync(join(EXT, 'background.js'), 'utf8')
+  const top = bg.split('chrome.runtime.onInstalled.addListener')[0]
+  assert.ok(!top.includes('contextMenus.create'))
+})
+
+test('redaction strips access keys in every form', () => {
+  const key = 'deadbeef'.repeat(8)
+  const samples = [
+    `http://h:45869/get_files/file?file_id=1&Hydrus-Client-API-Access-Key=${key}&x=1`,
+    `Hydrus-Client-API-Access-Key: ${key}`,
+    `{"hydrusKey":"${key}","hydrusUrl":"http://h"}`,
+    `access_key=${key}`,
+  ]
+  for (const t of samples) {
+    const out = redact(t)
+    assert.ok(!out.includes(key), t)
+    assert.ok(out.includes('REDACTED'), t)
+  }
+  assert.ok(redact(samples[0]).includes('&x=1'))
+  assert.equal(redact('no secrets here'), 'no secrets here')
+})
+
+test('redactSettings hides the key and scrubs other fields', () => {
+  const out = redactSettings({ hydrusKey: 'abcd1234', hydrusUrl: 'http://h', note: 'access_key=zzz' })
+  assert.ok(!JSON.stringify(out).includes('abcd1234'))
+  assert.ok(!JSON.stringify(out).includes('zzz'))
+  assert.equal(out.hydrusUrl, 'http://h')
+})
+
+test('ring buffer keeps only the last RING_MAX entries', () => {
+  let ring = []
+  for (let i = 0; i < RING_MAX + 25; i++) ring = pushEntry(ring, { t: 't', level: 'info', source: 's', msg: String(i) })
+  assert.equal(ring.length, RING_MAX)
+  assert.equal(ring[0].msg, '25')
+  assert.equal(ring.at(-1).msg, String(RING_MAX + 24))
+})
+
+test('bug report contains the pieces and never the key', () => {
+  const key = 'cafebabe'.repeat(8)
+  const text = buildReport({
+    manifest: { version: '0.2.0' },
+    userAgent: 'Edg/130',
+    settings: { hydrusKey: key, hydrusUrl: 'http://h:45869' },
+    ring: [{ t: '2026-12-11T00:00:00Z', level: 'error', source: 'popup', msg: `GET ?Hydrus-Client-API-Access-Key=${key} failed` }],
+    host: { host_version: '0.2.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok' },
+  })
+  assert.ok(!text.includes(key))
+  for (const want of ['0.2.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'popup']) assert.ok(text.includes(want), want)
+  assert.ok(buildReport({ manifest: {}, userAgent: 'x', settings: {}, ring: [], hostError: 'not found' }).includes('host unavailable: not found'))
+})
+
+test('backoff is exponential and capped; missing host is detected', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 10].map((a) => backoffDelay(a)), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000])
+  assert.ok(isHostMissing('Specified native messaging host not found.'))
+  assert.ok(!isHostMissing('some other error'))
+})
+
+test('Bridge: many calls share ONE native port; disconnect resolves pending calls', async () => {
+  let connects = 0
+  let port
+  globalThis.chrome = {
+    storage: { local: { get: async (d) => (typeof d === 'string' ? {} : { ...d }), set: async () => {} } },
+    runtime: {
+      lastError: null,
+      connectNative: () => {
+        connects++
+        const listeners = { msg: [], disc: [] }
+        port = {
+          onMessage: { addListener: (f) => listeners.msg.push(f) },
+          onDisconnect: { addListener: (f) => listeners.disc.push(f) },
+          postMessage: (m) => { if (m.op !== 'hang') queueMicrotask(() => listeners.msg.forEach((f) => f({ id: m.id, ok: true, op: m.op }))) },
+          disconnect: () => {},
+          listeners,
+        }
+        return port
+      },
+    },
+  }
+  const states = []
+  const b = new Bridge({ source: 'test', onState: (s) => states.push(s.state) })
+  for (let i = 0; i < 25; i++) assert.equal((await b.call('status')).ok, true)
+  assert.equal(connects, 1)
+  const pending = b.call('hang')
+  await new Promise((r) => setTimeout(r, 5))
+  globalThis.chrome.runtime.lastError = { message: 'Specified native messaging host not found.' }
+  port.listeners.disc.forEach((f) => f())
+  const r = await pending
+  assert.equal(r.ok, false)
+  assert.equal(r.hostMissing, true)
+  assert.deepEqual(states, ['up', 'down'])
+  delete globalThis.chrome
 })

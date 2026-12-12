@@ -1,0 +1,10 @@
+2026-12-12 05:43:47,458 INFO [244044] host 0.2.0 starting: python=/workspace/medeia/venv/bin/python (3.13.5) platform=linux medeia=None log=/workspace/medeia/Medeia-Macina-Extension/host/medeia-extension-host.log
+2026-12-12 05:43:47,458 WARNING [244044] unknown op 'bogus'
+2026-12-12 05:43:47,459 WARNING [244044] op=pipeline failed 0ms: pipeline needs a command
+2026-12-12 05:43:47,459 INFO [244044] browser disconnected (EOF); exiting
+2026-12-12 05:43:47,459 INFO [244044] host exit code=0
+2026-12-12 05:46:42,559 INFO [246135] host 0.2.0 starting: python=/workspace/medeia/venv/bin/python (3.13.5) platform=linux medeia=None log=/workspace/medeia/Medeia-Macina-Extension/host/medeia-extension-host.log
+2026-12-12 05:46:42,559 WARNING [246135] unknown op 'bogus'
+2026-12-12 05:46:42,559 WARNING [246135] op=pipeline failed 0ms: pipeline needs a command
+2026-12-12 05:46:42,559 INFO [246135] browser disconnected (EOF); exiting
+2026-12-12 05:46:42,559 INFO [246135] host exit code=0

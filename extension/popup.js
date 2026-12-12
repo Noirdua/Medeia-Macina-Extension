@@ -1,5 +1,16 @@
-import { callHost, getSettings } from './lib/native.js'
+import { Bridge, backoffDelay, getSettings } from './lib/native.js'
 import { HydrusClient, fileUrl, thumbnailUrl, displayTitle } from './lib/hydrus.js'
+import { log, logError, logInfo, setDebug } from './lib/log.js'
+
+// One long-lived native port for as long as the popup is open. The host pushes
+// status events (only while watching); closing the popup disconnects the port and
+// the host exits. No setInterval anywhere.
+const MAX_RESULTS_SHOWN = 200
+let bridge = null
+let reconnectTimer = null
+let reconnectAttempt = 0
+
+const callHost = (op, payload) => bridge.call(op, payload)
 
 const $ = (id) => document.getElementById(id)
 let settings = null
@@ -32,11 +43,9 @@ const fmt = (s) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
 
-async function refresh() {
-  const st = await callHost('status')
-  if (!handle(st)) return
+function renderStatus(st) {
   if (!st.running) {
-    $('np-title').textContent = 'mpv not running'
+    $('np-title').textContent = st.error ? `mpv status error: ${st.error}` : 'mpv not running'
     $('np-time').textContent = ''
     $('playlist').innerHTML = ''
     return
@@ -46,20 +55,55 @@ async function refresh() {
   if (!seeking && st.duration) $('seek').value = String(Math.round((100 * (st.time_pos || 0)) / st.duration))
   if (typeof st.volume === 'number') $('volume').value = String(Math.round(st.volume))
   $('seek').dataset.duration = st.duration || 0
-  const pl = $('playlist')
-  pl.innerHTML = ''
-  ;(st.playlist || []).forEach((e, i) => {
-    const li = document.createElement('li')
-    li.textContent = e.title || `item ${i + 1}`
-    if (e.current) li.className = 'current'
-    li.onclick = () => control('jump', { value: i })
-    pl.appendChild(li)
-  })
+  const sig = JSON.stringify(st.playlist || [])
+  if (sig !== renderStatus.lastPlaylist) {
+    renderStatus.lastPlaylist = sig
+    const pl = $('playlist')
+    pl.replaceChildren(...(st.playlist || []).map((e, i) => {
+      const li = document.createElement('li')
+      li.textContent = e.title || `item ${i + 1}`
+      if (e.current) li.className = 'current'
+      li.onclick = () => control('jump', { value: i })
+      return li
+    }))
+  }
+}
+
+function onHostEvent(m) {
+  if (m.event === 'status') {
+    $('host-missing').hidden = true
+    renderStatus(m)
+  }
+}
+
+function onHostState(s) {
+  if (s.state === 'up') {
+    reconnectAttempt = 0
+    return
+  }
+  if (s.hostMissing) {
+    $('host-missing').hidden = false
+    $('host-error').textContent = s.error || ''
+    return // not installed: never retry in a loop
+  }
+  scheduleReconnect(s.error)
+}
+
+function scheduleReconnect(error) {
+  if (reconnectTimer || reconnectAttempt >= 5) {
+    if (reconnectAttempt >= 5) showError(`Lost the native host: ${error || ''}\nReopen the popup to retry.`)
+    return
+  }
+  const delay = backoffDelay(reconnectAttempt++)
+  logInfo('popup', `reconnecting in ${delay}ms (attempt ${reconnectAttempt})`)
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null
+    if (await bridge.connect()) bridge.call('watch', { interval: 1 })
+  }, delay)
 }
 
 async function control(action, extra = {}) {
-  handle(await callHost('control', { action, ...extra }))
-  setTimeout(refresh, 250)
+  handle(await callHost('control', { action, ...extra }))  // host pushes the new status right away
 }
 
 function item(f) {
@@ -69,13 +113,12 @@ function item(f) {
 async function play(files, mode) {
   if (!files.length) return
   handle(await callHost('play', { items: files.map(item), mode }))
-  setTimeout(refresh, 800)
 }
 
 function renderResults() {
   const ul = $('results')
-  ul.innerHTML = ''
-  for (const f of results) {
+  const rows = []
+  for (const f of results.slice(0, MAX_RESULTS_SHOWN)) {
     const li = document.createElement('li')
     const img = document.createElement('img')
     img.loading = 'lazy'
@@ -97,8 +140,9 @@ function renderResults() {
     q.title = 'Queue'
     q.onclick = () => play([f], 'append')
     li.append(img, meta, p, q)
-    ul.appendChild(li)
+    rows.push(li)
   }
+  ul.replaceChildren(...rows)
 }
 
 async function search(ev) {
@@ -110,7 +154,7 @@ async function search(ev) {
   showError('')
   $('results').innerHTML = '<li class="small">Searching…</li>'
   try {
-    const client = new HydrusClient(settings)
+    const client = new HydrusClient(settings, undefined, (level, msg) => log(level, 'hydrus', msg))
     const ids = await client.search($('q').value, { audioOnly: $('audio-only').checked, limit: 200 })
     results = await client.metadata(ids)
     renderResults()
@@ -157,14 +201,13 @@ async function pollJob(pid, started = Date.now()) {
   }
   const secs = Math.round((Date.now() - started) / 1000)
   $('job').textContent = `Sending… ${secs}s`
-  if (secs < 900) setTimeout(() => pollJob(pid, started), 1500)
+  if (secs < 900) setTimeout(() => pollJob(pid, started), secs < 20 ? 1500 : 5000)
 }
 
 $('play-page').onclick = async () => {
   const tab = await currentTab()
   if (!tab.url) return showError('No page URL')
   handle(await callHost('play', { items: [{ url: tab.url, title: tab.title || '' }], mode: 'replace' }))
-  setTimeout(refresh, 1500)
 }
 $('send-page').onclick = async () => {
   const tab = await currentTab()
@@ -178,11 +221,17 @@ $('send-page').onclick = async () => {
 }
 $('open-options').onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage() }
 
+window.addEventListener('pagehide', () => { if (bridge) bridge.close() })
+
 ;(async () => {
   settings = await getSettings()
+  setDebug(settings.debug)
   $('audio-only').checked = settings.audioOnly !== false
   const last = await chrome.storage.session?.get({ lastError: '' })
   if (last && last.lastError) showError(`Last menu action failed: ${last.lastError}`)
-  await refresh()
-  setInterval(refresh, 1500)
+  bridge = new Bridge({ source: 'popup', onEvent: onHostEvent, onState: onHostState })
+  if (await bridge.connect()) {
+    const r = await bridge.call('watch', { interval: 1 })
+    handle(r)
+  }
 })()

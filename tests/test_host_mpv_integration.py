@@ -111,3 +111,35 @@ def test_play_control_status_against_real_mpv(env):
         assert wait_for(lambda: h.call("status")["media_title"] == "Tone A")
     finally:
         h.close()
+
+
+def test_watch_pushes_about_once_a_second_while_playing_and_stays_cheap(env):
+    h = HostProc(env)
+    try:
+        assert h.call("play", mode="replace", items=[{"url": "av://lavfi:sine=frequency=440:duration=60", "title": "Tone"}])["ok"]
+        assert h.call("watch", interval=1)["ok"]
+        t0 = time.time()
+        cpu0 = _cpu(h.p.pid)
+        pushes = []
+        while time.time() - t0 < 6:
+            import select
+
+            r, _, _ = select.select([h.p.stdout], [], [], 0.5)
+            if r:
+                (n,) = struct.unpack("<I", h.p.stdout.read(4))
+                m = json.loads(h.p.stdout.read(n))
+                if m.get("event") == "status":
+                    pushes.append(m)
+        cpu = _cpu(h.p.pid) - cpu0
+        assert 3 <= len(pushes) <= 9, len(pushes)  # ~1/s (time-pos changes), never a flood
+        assert pushes[-1]["media_title"] == "Tone" and pushes[-1]["running"]
+        assert cpu < 0.5, cpu  # 6 s of playback status
+        h.call("unwatch")
+    finally:
+        h.close()
+
+
+def _cpu(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        parts = f.read().rsplit(")", 1)[1].split()
+    return (int(parts[11]) + int(parts[12])) / os.sysconf("SC_CLK_TCK")

@@ -13,5 +13,11 @@
 <label><input type="checkbox" id="audioOnly"> Search audio only by default</label>
 <p><button id="save">Save</button> <button id="test">Test connection</button></p>
 <div id="status"></div>
+<h3>Bug report</h3>
+<label><input type="checkbox" id="debug"> Debug logging (more detail; leave off unless asked)</label>
+<p><button id="copy-report">Copy debug info</button> <button id="download-report">Download log</button> <button id="clear-log">Clear extension log</button></p>
+<div class="small">The report holds the extension version, browser, settings (access key redacted), the extension log, and the tail of the host log
+(<code>&lt;Medeia-Macina&gt;\Log\medeia-extension-host.log</code>) and newest <code>medeia-oneshot-*.log</code>. Access keys are stripped.</div>
+<div id="report-status" class="small"></div>
 <script type="module" src="options.js"></script>
 </body></html>
