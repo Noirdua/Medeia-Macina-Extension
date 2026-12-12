@@ -5,3 +5,5 @@ dist/
 node_modules/
 __pycache__/
 *.pem
+host/*.log
+host/*.log.*

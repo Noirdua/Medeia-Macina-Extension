@@ -11,7 +11,7 @@ It replaces the playback side of [hydrusnetwork-player](https://github.com/Noird
 ## How it works
 
 ```
-popup / context menu ──chrome.runtime.sendNativeMessage──▶ host/medeia_host.py (Python, Medeia's venv)
+popup ──one long-lived chrome.runtime.connectNative port──▶ (context menu: short-lived port per click) host/medeia_host.py (Python, Medeia's venv)
         │                                                     ├─ Medeia mpv plugin (plugins/mpv/mpv_ipc.py): start or reuse mpv
         │                                                     │  on the same IPC pipe as the REPL (\\.\pipe\mpv-medios-macina)
         │                                                     └─ Medeia CLI one-shot: scripts/cli_entry.py pipeline …
@@ -20,7 +20,9 @@ popup / context menu ──chrome.runtime.sendNativeMessage──▶ host/medeia
 
 Media URLs passed to mpv are `/get_files/file?file_id=…&Hydrus-Client-API-Access-Key=…`, because mpv can't send the header for them. The host redacts the key from the status it returns.
 
-Host ops: `ping`, `play` (`items`, `mode` = replace|append), `control` (toggle, pause, play, next, prev, stop, seek, volume, jump), `status`, `pipeline`, `send_to_hydrus`, `job` (reads the one-shot `.status.json` by pid).
+The popup keeps ONE native port open while it is visible; the host pushes mpv status only while the popup is watching (about once a second, and only when something changed). Closing the popup disconnects the port and the host exits. The service worker has no timers and no polling.
+
+Host ops: `ping`, `watch`/`unwatch` (push `status` events), `get_logs`, `set_debug`, `play` (`items`, `mode` = replace|append), `control` (toggle, pause, play, next, prev, stop, seek, volume, jump), `status`, `pipeline`, `send_to_hydrus`, `job` (reads the one-shot `.status.json` by pid).
 
 ## Install on Windows (Edge)
 
@@ -47,11 +49,26 @@ Uninstall with `scripts\uninstall-host.ps1` and remove the extension.
 
 **Troubleshooting:** "Specified native messaging host not found" means step 2 didn't register the host, or Edge wasn't restarted. For host errors, run `host\medeia_host.bat` by hand to catch Python errors. "Send to Hydrus" failures are written to the newest `Medeia-Macina\Log\medeia-oneshot-*.log`.
 
+## Logs and bug reports
+
+| What | Where |
+| --- | --- |
+| Native host log (rotating, about 1 MB x 3, access keys stripped) | `<Medeia-Macina>\Log\medeia-extension-host.log` |
+| One-shot runs ("Send to Hydrus") | `<Medeia-Macina>\Log\medeia-oneshot-*.log` |
+| Extension log (last 500 entries: host connects/disconnects, errors, Hydrus failures) | `chrome.storage.local`, shown in the report |
+
+**Export a report:** extension **Settings → Bug report → Copy debug info** or **Download log**. It bundles the extension version, browser, settings with the access key redacted, the extension log, and the tail of the host log and the newest one-shot log. Turn on **Debug logging** there only when asked (it logs request timings and status polls, so it is off by default).
+
+## Updating
+
+`git pull` in this folder, then **reload the extension** at `edge://extensions` (the host is read from this folder, so no installer re-run is needed unless the Medeia path or Python changed).
+
 ## Development
 
 ```
 npm test              # extension lint/build checks + Hydrus helper tests (node --test)
 python -m pytest -q   # host protocol tests; the mpv integration test needs mpv and the
                       # Medeia-Macina / Medeia-Macina-Plugin checkouts next to this repo
+python scripts/measure_host.py spawn|port|idle [secs]   # host CPU / spawns per minute
 npm run build         # dist/medeia-macina-extension.zip
 ```
