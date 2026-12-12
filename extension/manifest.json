@@ -1,14 +1,57 @@
 {
   "manifest_version": 3,
   "name": "Medeia-Macina",
-  "version": "0.3.2",
-  "description": "Browse Hydrus and play it (or any page) in mpv through Medeia-Macina.",
+  "version": "0.4.0",
+  "description": "Browse Hydrus and play it (or any yt-dlp/mpv-playable page) in mpv through Medeia-Macina. The toolbar icon lights up on playable pages.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+CNE6T+cbMkd8UFdv0Ox+yd01v4d/MSNzNNZTxaf9G5L1mdHlTbuZmMpTnUncaaLBCw788YZlCelcY57oZLxyFMzcZOKHYWIjA89ttQRXhIIF4iefvt1Em9ApXe3JFTZkU4yTCPFFWt3QPu5no5lRAgijM/pvuxJgIaSJ1EHhxZtnOmta0ra9/S+O9D10iu0Pgo2y520TYs3X0VqyA9hEMrSMiDwCI0gwjfjGLzn9bI7MAZw8db8fOSWDVupqCywCPMSPcWTSVoApGLZKl/v8eVuVuQA4ORaNfK96rM0I2aPrFDofipTJd0L2xYheOUvqIDzdHJ7h5kL/HrSuSYafwIDAQAB",
   "minimum_chrome_version": "116",
-  "permissions": ["nativeMessaging", "storage", "contextMenus", "activeTab"],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
-  "background": { "service_worker": "background.js", "type": "module" },
-  "action": { "default_popup": "popup.html", "default_title": "Medeia-Macina" },
-  "options_ui": { "page": "options.html", "open_in_tab": true },
-  "icons": { "128": "icon128.png" }
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "contextMenus",
+    "activeTab",
+    "tabs"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Medeia-Macina",
+    "default_icon": {
+      "16": "icons/icon-off-16.png",
+      "32": "icons/icon-off-32.png",
+      "48": "icons/icon-off-48.png",
+      "128": "icons/icon-off-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "commands": {
+    "play-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Play the current page in mpv"
+    },
+    "queue-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+Q"
+      },
+      "description": "Queue the current page in mpv"
+    }
+  }
 }

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.3.2"
+HOST_VERSION = "0.4.0"
 # Timeouts (seconds). Everything that can hang has a short deadline and a clear error.
 PROBE_TIMEOUT = 2.0        # one IPC round trip to decide ok / absent / unresponsive
 UNRESPONSIVE_GRACE = 3.0   # how long an unresponsive mpv may stay busy before play recovers it
@@ -205,6 +205,7 @@ def is_ytdlp_url(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in _YTDLP_HOSTS)
 
 
+_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 _ERROR_LINE = re.compile(r"(error|fail|403|404|unable|forbidden|not found|unsupported|sign in|bot)", re.I)
 # mpv --log-file lines look like "[  0.049][v][cplayer] ..."; verbose/debug/trace/info lines are
 # chatter ("Failed sending hook command ...", "DR failed") and must not be reported as play errors.
@@ -486,6 +487,26 @@ class Host:
             info["mpv_error"] = str(exc)
         return info
 
+    @staticmethod
+    def _start_seconds(item: Dict[str, Any]) -> Optional[float]:
+        try:
+            v = item.get("start")
+            v = float(v) if v is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+        return v if v > 0 else None
+
+    def _idle_or_splash(self, mpv: Any) -> bool:
+        """True when nothing real is playing (idle, or Medeia's splash image), so queueing should just play."""
+        try:
+            if mpv.get_property("idle-active", None) is True:
+                return True
+            path = str(mpv.get_property("path", "") or "").replace("\\", "/").lower()
+            # no path yet = mpv was just started and has not loaded its splash image
+            return not path or path.endswith("/splash.png") or path == "splash.png"
+        except Exception:
+            return False
+
     def op_play(self, msg):
         items = msg.get("items")
         if not isinstance(items, list) or not items:
@@ -497,6 +518,16 @@ class Host:
         t0 = time.time()
         mpv = self.ensure_running(msg)
         log.info("play: mpv ready in %.1fs", time.time() - t0)
+        volume = msg.get("volume")
+        if isinstance(volume, (int, float)) and not isinstance(volume, bool):
+            try:
+                self.command(mpv, "set_property", "volume", max(0.0, min(130.0, float(volume))))
+            except HostError as exc:
+                log.warning("could not set volume: %s", exc)
+        effective = mode
+        if mode == "append" and self._idle_or_splash(mpv):
+            effective = "replace"
+            log.info("queue requested but nothing is playing; playing instead")
         loaded = 0
         resolving = 0
         for idx, item in enumerate(items):
@@ -505,14 +536,24 @@ class Host:
             url = str((item or {}).get("url") or "").strip()
             if not url:
                 continue
-            log.info("play %s mode=%s url=%s", "page" if is_ytdlp_url(url) else "direct", mode, redact(url))
-            if mode == "replace" and loaded == 0 and resolving == 0 and is_ytdlp_url(url):
-                self._resolve_async(msg, mpv, url)
+            start = self._start_seconds(item)
+            resolve = item.get("resolve")
+            resolve = is_ytdlp_url(url) if resolve is None else bool(resolve)
+            fmt = str(item.get("format") or msg.get("format") or "").strip()
+            log.info("play %s mode=%s%s format=%s start=%s url=%s", "page" if resolve else "direct", effective,
+                     " (queued as replace)" if effective != mode else "", fmt or "-", start or "-", redact(url))
+            if resolve and resolving == 0 and (effective == "append" or loaded == 0):
+                self._resolve_async(msg, mpv, url, fmt=fmt, start=start, append=(effective == "append"))
                 resolving += 1
                 continue
-            flag = "replace" if (mode == "replace" and loaded == 0) else "append-play"
+            flag = "replace" if (effective == "replace" and loaded == 0 and resolving == 0) else "append-play"
             title = str(item.get("title") or "").strip()
-            options = "force-media-title=%s" % title.replace(",", " ") if title else ""
+            opts = []
+            if title:
+                opts.append("force-media-title=%s" % title.replace(",", " "))
+            if start:
+                opts.append("start=%s" % (int(start) if float(start).is_integer() else start))
+            options = ",".join(opts)
             try:
                 # mpv >= 0.38: loadfile <url> <flags> <index> <options>
                 self.command(mpv, "loadfile", url, flag, -1, options)
@@ -522,15 +563,37 @@ class Host:
             loaded += 1
         if not loaded and not resolving:
             raise HostError("no playable urls")
-        if mode == "replace" and loaded:
+        if effective == "replace" and loaded:
             try:
                 self.command(mpv, "set_property", "pause", False)
             except HostError:
                 pass
         self._kick.set()
-        if loaded:
+        if loaded and effective == "replace":
             self._post_play_check(msg, "direct")
-        return {"loaded": loaded, "resolving": resolving}
+        return {"loaded": loaded, "resolving": resolving, "queued": effective == "append"}
+
+    def op_ytdlp_domains(self, msg):
+        """Domains Medeia's yt-dlp plugin supports (the extension caches this; it is not polled)."""
+        provider = getattr(self, "_domains_provider", None)
+        if provider is not None:
+            raw = provider()
+        else:
+            root = self.medeia_root(msg)
+            self._import_medeia(root)
+            t0 = time.time()
+            try:
+                from PluginCore.registry import get_plugin_class  # type: ignore
+
+                cls = get_plugin_class("ytdlp")
+                raw = list(cls.url_patterns()) if cls is not None else []
+            except Exception as exc:
+                raise HostError("Medeia yt-dlp plugin unavailable: %s" % exc)
+            log.info("collected %d yt-dlp domain patterns in %.1fs", len(raw), time.time() - t0)
+        domains = sorted({str(d).strip().lower() for d in raw if isinstance(d, str) and _DOMAIN_RE.match(str(d).strip().lower())})
+        if not domains:
+            raise HostError("Medeia's yt-dlp plugin returned no domains (is yt-dlp installed in its venv?)")
+        return {"domains": domains, "count": len(domains), "ytdlp_version": _ytdlp_version()}
 
     # -- YouTube etc.: resolve with Medeia's yt-dlp plugin exactly like the Lua/helper does -----
     def _helper_module(self, msg):
@@ -545,7 +608,7 @@ class Host:
                 raise HostError("Medeia mpv plugin has no pipeline_helper (update the plugin)")
         return self._ph
 
-    def _resolve_async(self, msg, mpv, url: str) -> None:
+    def _resolve_async(self, msg, mpv, url: str, fmt: str = "", start: Optional[float] = None, append: bool = False) -> None:
         mark = None
         mpv_log = self.mpv_log_path(msg)
         try:
@@ -580,7 +643,14 @@ class Host:
 
                 def run() -> None:
                     try:
-                        box["result"] = ph._run_op("ytdlp-resolve", {"url": url})
+                        data: Dict[str, Any] = {"url": url}
+                        if fmt:
+                            data["format"] = fmt
+                        if start:
+                            data["start"] = start
+                        if append:
+                            data["append"] = True
+                        box["result"] = ph._run_op("ytdlp-resolve", data)
                     except Exception as exc:  # noqa: BLE001
                         box["exc"] = exc
                         box["tb"] = traceback.format_exc()
@@ -609,9 +679,9 @@ class Host:
                 log.info("ytdlp resolve for a superseded play finished (%s) in %.1fs; not reporting", error, took)
                 return
             log.info("ytdlp resolve %s in %.1fs: %s url=%s", "ok" if ok else "FAILED", took, error, redact(url))
-            self.emit({"event": "play-result", "ok": ok, "error": redact(error), "url": redact(url), "seconds": round(took, 1)})
-            if ok:
-                self._post_play_check(msg, "ytdlp", mark, started=t0)
+            self.emit({"event": "play-result", "ok": ok, "error": redact(error), "url": redact(url), "seconds": round(took, 1), "queued": append})
+            if ok and not append:
+                self._post_play_check(msg, "ytdlp", mark, started=t0, start=start)
             self._kick.set()
 
         t = threading.Thread(target=work, name="ytdlp-resolve", daemon=True)
@@ -625,7 +695,8 @@ class Host:
             t.join(max(0.0, end - time.time()))
         self._pending = [t for t in self._pending if t.is_alive()]
 
-    def _post_play_check(self, msg, kind: str, mark: Optional[int] = None, started: Optional[float] = None) -> None:
+    def _post_play_check(self, msg, kind: str, mark: Optional[int] = None, started: Optional[float] = None,
+                         start: Optional[float] = None) -> None:
         """Follow a play until mpv actually plays; log the time to first frame and surface stalls/errors."""
         mpv_log = self.mpv_log_path(msg)
         if mark is None:
@@ -661,6 +732,12 @@ class Host:
                 idle = props.get("idle-active") is True
                 if not idle and isinstance(tp, (int, float)) and tp > 0:
                     log.info("post-play (%s): PLAYING %.1fs after loadfile, %.1fs after the play request", kind, age, time.time() - t_req)
+                    if start and tp < start - 3:  # older plugin ignored the start option: seek ourselves
+                        try:
+                            self.command(m, "seek", start, "absolute")
+                            log.info("seeked to requested start %ss", start)
+                        except HostError as exc:
+                            log.warning("seek to start %ss failed: %s", start, exc)
                     return
                 errors = mpv_log_errors(mpv_log, mark)
                 if (idle and age >= 4.0) or errors:

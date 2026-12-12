@@ -23,7 +23,7 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.3.2')
+  assert.equal(manifest.version, '0.4.0')
   assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {
@@ -227,4 +227,29 @@ test('Bridge: many calls share ONE native port; disconnect resolves pending call
   assert.equal(r.hostMissing, true)
   assert.deepEqual(states, ['up', 'down'])
   delete globalThis.chrome
+})
+
+
+test('icons: lit and greyed PNGs at 16/32/48/128, true colour + alpha, wired in the manifest', () => {
+  for (const [prefix, key] of [['icon', manifest.icons], ['icon-off', manifest.action.default_icon]]) {
+    for (const n of [16, 32, 48, 128]) {
+      const rel = key[String(n)]
+      assert.equal(rel, 'icons/' + prefix + '-' + n + '.png')
+      const buf = readFileSync(join(EXT, rel))
+      assert.equal(buf.subarray(1, 4).toString(), 'PNG')
+      assert.equal(buf.readUInt32BE(16), n)
+      assert.equal(buf.readUInt32BE(20), n)
+      assert.equal(buf[24], 8, 'bit depth')
+      assert.equal(buf[25], 6, 'RGBA')
+    }
+  }
+  assert.notDeepEqual(readFileSync(join(EXT, 'icons/icon-48.png')), readFileSync(join(EXT, 'icons/icon-off-48.png')))
+})
+
+test('manifest 0.4: tabs permission (URL matching), shortcuts, no host spawn permission creep', () => {
+  assert.ok(manifest.permissions.includes('tabs'))
+  assert.ok(!manifest.permissions.includes('alarms'))
+  assert.deepEqual(Object.keys(manifest.commands).sort(), ['play-page', 'queue-page'])
+  for (const c of Object.values(manifest.commands)) assert.ok(c.suggested_key.default.startsWith('Alt+'))
+  assert.ok(!manifest.host_permissions, 'no always-on host permissions')
 })

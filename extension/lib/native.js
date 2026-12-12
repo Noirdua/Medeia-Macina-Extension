@@ -5,20 +5,13 @@
 // Nothing here runs on a timer except per-request timeouts that are cleared on reply.
 import { logError, logInfo, logDebug } from './log.js'
 import { redact } from './redact.js'
+import { normalizeSettings, STORAGE_QUERY } from './settings.js'
 
 export const HOST_NAME = 'com.medeia.macina'
 export const CALL_TIMEOUT_MS = 20000
 
 export async function getSettings() {
-  return chrome.storage.local.get({
-    hydrusUrl: 'http://127.0.0.1:45869',
-    hydrusKey: '',
-    hydrusInstance: 'rpi',
-    medeiaPath: '',
-    pythonPath: '',
-    audioOnly: true,
-    debug: false,
-  })
+  return normalizeSettings(await chrome.storage.local.get(STORAGE_QUERY))
 }
 
 export function isHostMissing(message) {

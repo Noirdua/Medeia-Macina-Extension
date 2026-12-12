@@ -1,6 +1,11 @@
 import { Bridge, backoffDelay, getSettings } from './lib/native.js'
 import { HydrusClient, fileUrl, thumbnailUrl, displayTitle } from './lib/hydrus.js'
 import { log, logError, logInfo, setDebug } from './lib/log.js'
+import { loadMatcher } from './lib/domains.js'
+import { QUALITIES, qualityLabel } from './lib/quality.js'
+import { popupAudioOnlyDefault } from './lib/settings.js'
+import { buildPlayRequest } from './lib/play.js'
+import { tooltipFor } from './lib/playable.js'
 
 // One long-lived native port for as long as the popup is open. The host pushes
 // status events (only while watching); closing the popup disconnects the port and
@@ -16,6 +21,8 @@ const $ = (id) => document.getElementById(id)
 let settings = null
 let results = []
 let seeking = false
+let matcher = null
+let pageTab = {}
 
 function showError(text) {
   $('error').hidden = !text
@@ -92,7 +99,7 @@ function renderStatus(st) {
 function onHostEvent(m) {
   if (m.event === 'play-result' || m.event === 'play-warning') logInfo('popup', `host event ${m.event}: ${JSON.stringify(m)}`)
   if (m.event === 'play-result') {
-    $('job').textContent = m.ok ? `Loaded in mpv (resolved in ${m.seconds}s).` : ''
+    $('job').textContent = m.ok ? (m.queued ? `Queued in mpv (resolved in ${m.seconds}s).` : `Loaded in mpv (resolved in ${m.seconds}s).`) : ''
     if (!m.ok) showError(`Could not play: ${m.error || 'unknown error'}\nSee Settings → Bug report (includes the mpv log).`)
     return
   }
@@ -157,7 +164,9 @@ function item(f) {
 async function play(files, mode) {
   if (!files.length) return
   if (!settings.hydrusKey) return showError('The Hydrus access key is empty. Set it in Settings (or "Fill from Medeia config").')
-  handle(await callHost('play', { items: files.map(item), mode }))
+  const req = { items: files.map(item), mode }
+  if (settings.rememberVolume && typeof settings.volume === 'number') req.volume = settings.volume
+  handle(await callHost('play', req))
 }
 
 function renderResults() {
@@ -179,7 +188,7 @@ function renderResults() {
     const p = document.createElement('button')
     p.textContent = '▶'
     p.title = 'Play'
-    p.onclick = () => play([f], 'replace')
+    p.onclick = () => play([f], settings.defaultMode)
     const q = document.createElement('button')
     q.textContent = '+'
     q.title = 'Queue'
@@ -224,9 +233,13 @@ $('seek').onchange = () => {
   const d = Number($('seek').dataset.duration || 0)
   if (d) control('seek', { value: (Number($('seek').value) / 100) * d, absolute: true })
 }
-$('volume').onchange = () => control('volume', { value: Number($('volume').value) })
+$('volume').onchange = () => {
+  const value = Number($('volume').value)
+  if (settings.rememberVolume) chrome.storage.local.set({ volume: value })
+  control('volume', { value })
+}
 $('search-form').onsubmit = search
-$('play-all').onclick = (e) => { e.preventDefault(); play(results, 'replace') }
+$('play-all').onclick = (e) => { e.preventDefault(); play(results, settings.defaultMode) }
 $('queue-all').onclick = (e) => { e.preventDefault(); play(results, 'append') }
 async function currentTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
@@ -249,13 +262,19 @@ async function pollJob(pid, started = Date.now()) {
   if (secs < 900) setTimeout(() => pollJob(pid, started), secs < 20 ? 1500 : 5000)
 }
 
-$('play-page').onclick = async () => {
+async function playPage(action) {
   const tab = await currentTab()
   if (!tab.url) return showError('No page URL')
-  logInfo('popup', `play page: ${tab.url}`)
-  const r = await callHost('play', { items: [{ url: tab.url, title: tab.title || '' }], mode: 'replace' })
-  if (handle(r) && r.resolving) $('job').textContent = 'Resolving with yt-dlp… (mpv opens first, the video follows)'
+  const base = matcher.classify(tab.url)
+  // Not recognised: still try (yt-dlp has a generic extractor); the resolver reports a clear error.
+  const classification = base.playable ? base : { ...base, resolve: /^https?:/i.test(tab.url) }
+  const req = buildPlayRequest({ url: tab.url, title: tab.title || '', settings, classification, quality: $('quality').value || undefined, action })
+  logInfo('popup', `${action} page: ${tab.url} format=${req.items[0].format || '-'} start=${req.items[0].start || '-'}`)
+  const r = await callHost('play', req)
+  if (handle(r) && r.resolving) $('job').textContent = `Resolving with yt-dlp (${$('quality').selectedOptions[0].textContent})… (mpv opens first, the video follows)`
 }
+$('play-page').onclick = () => playPage('play')
+$('queue-page').onclick = () => playPage('queue')
 $('send-page').onclick = async () => {
   const tab = await currentTab()
   if (!tab.url) return showError('No page URL')
@@ -274,7 +293,15 @@ window.addEventListener('pagehide', () => { if (bridge) bridge.close() })
 ;(async () => {
   settings = await getSettings()
   setDebug(settings.debug)
-  $('audio-only').checked = settings.audioOnly !== false
+  $('audio-only').checked = popupAudioOnlyDefault(settings)
+  $('quality').replaceChildren(new Option('Default (' + qualityLabel(settings.quality) + ')', ''), ...QUALITIES.map((q) => new Option(q.label, q.id)))
+  matcher = await loadMatcher()
+  pageTab = await currentTab()
+  const c = matcher.classify(pageTab.url || '')
+  $('page-info').textContent = c.playable ? `Playable page: ${c.label}${c.start ? `, starts at ${c.start}s` : ''}` : 'Not recognised as playable (Play will still try yt-dlp)'
+  $('play-page').title = tooltipFor(c)
+  if (settings.defaultMode === 'append') $('play-page').textContent = '＋ Play this page (adds to queue)'
+
   const last = await chrome.storage.session?.get({ lastError: '' })
   if (last && last.lastError) showError(`Last menu action failed: ${last.lastError}`)
   bridge = new Bridge({ source: 'popup', onEvent: onHostEvent, onState: onHostState })

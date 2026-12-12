@@ -1,6 +1,6 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><title>Medeia-Macina settings</title>
-<style>body{font:14px system-ui,sans-serif;max-width:640px;margin:24px auto} label{display:block;margin:10px 0 2px} input[type=text],input[type=password]{width:100%;padding:6px} .small{color:#666;font-size:12px} #status{margin-top:12px;white-space:pre-wrap}</style>
+<style>body{font:14px system-ui,sans-serif;max-width:640px;margin:24px auto} label{display:block;margin:10px 0 2px} input[type=text],input[type=password]{width:100%;padding:6px} select{padding:5px;min-width:260px} .small{color:#666;font-size:12px} #status{margin-top:12px;white-space:pre-wrap}</style>
 </head><body>
 <h2>Medeia-Macina</h2>
 <label>Hydrus API URL</label><input type="text" id="hydrusUrl" placeholder="http://192.168.1.50:45869">
@@ -10,7 +10,21 @@
 <label>Medeia-Macina folder</label><input type="text" id="medeiaPath" placeholder="C:\Users\you\Medeia-Macina">
 <label>Python for Medeia commands (optional)</label><input type="text" id="pythonPath" placeholder="C:\Users\you\Medeia-Macina\.venv\Scripts\python.exe">
 <div class="small">Empty = values written by the native host installer.</div>
-<label><input type="checkbox" id="audioOnly"> Search audio only by default</label>
+<h3>Playing pages (YouTube and other yt-dlp sites)</h3>
+<label>Default quality</label>
+<select id="quality"></select>
+<div class="small">Used by every "Play / Queue page" action (popup, right-click menu, shortcuts). The popup can override it for a single play. "Audio only" skips the video.</div>
+<label>Default play mode</label>
+<select id="defaultMode"><option value="replace">Replace what is playing</option><option value="append">Add to the queue</option></select>
+<div class="small">What the Play buttons, the "Play in mpv" menu and the Play shortcut do. The "Queue" actions always add to the queue.</div>
+<label><input type="checkbox" id="rememberVolume"> Remember the volume I set in the popup and use it for new plays</label>
+<h3>Toolbar icon</h3>
+<div class="small">The icon lights up (colour + green badge) when the active tab is a page yt-dlp or mpv can play. This is matched locally against a cached yt-dlp site list; nothing is sent anywhere.</div>
+<p><button id="refresh-sites">Refresh yt-dlp site list</button> <span class="small" id="sites-status"></span></p>
+<h3>Keyboard shortcuts</h3>
+<div class="small"><b>Alt+Shift+P</b> play the current page in mpv, <b>Alt+Shift+Q</b> queue it. Change them at <code>edge://extensions/shortcuts</code>.</div>
+<h3>Hydrus</h3>
+<label><input type="checkbox" id="searchAudioOnly"> Search audio only by default</label>
 <p><button id="save">Save</button> <button id="test">Test connection</button> <button id="fill">Fill from Medeia config</button></p>
 <div id="status"></div>
 <h3>Bug report</h3>
