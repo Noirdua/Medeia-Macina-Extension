@@ -20,6 +20,26 @@ let seeking = false
 function showError(text) {
   $('error').hidden = !text
   $('error').textContent = text || ''
+  if (!text) showRestart(false)
+}
+
+// Shown when mpv is stuck (pipe open but not answering): one click kills it and starts a fresh mpv.
+function showRestart(on) {
+  $('restart-mpv').hidden = !on
+}
+
+async function restartMpv() {
+  $('restart-mpv').disabled = true
+  $('job').textContent = 'Restarting mpv…'
+  logInfo('popup', 'restart mpv requested')
+  const r = await callHost('restart_mpv', {})
+  $('restart-mpv').disabled = false
+  if (handle(r)) {
+    showRestart(false)
+    $('job').textContent = r.killed && r.killed.length ? `Restarted mpv (closed stuck process ${r.killed.join(', ')}).` : 'Restarted mpv.'
+  } else {
+    showRestart(true)
+  }
 }
 
 function handle(reply) {
@@ -78,11 +98,24 @@ function onHostEvent(m) {
   }
   if (m.event === 'play-warning') {
     showError(`mpv did not start playing: ${m.error}`)
+    if (m.unresponsive || m.stalled) showRestart(true)
     return
   }
   if (m.event === 'status') {
     $('host-missing').hidden = true
-    if (m.busy) return void ($('job').textContent = 'mpv is busy (loading / resolving)…')
+    if (m.busy) {
+      $('job').dataset.busy = '1'
+      $('job').textContent = `mpv is busy (loading / resolving)… ${m.busy_seconds ? m.busy_seconds + 's' : ''}`
+      return
+    }
+    if ($('job').dataset.busy) {  // busy clears itself as soon as mpv answers (or is declared stuck)
+      delete $('job').dataset.busy
+      $('job').textContent = ''
+    }
+    if (m.unresponsive) {
+      showError(m.error || 'mpv is not responding')
+      showRestart(true)
+    }
     renderStatus(m)
   }
 }
@@ -233,6 +266,7 @@ $('send-page').onclick = async () => {
   })
   if (handle(r)) pollJob(r.pid)
 }
+$('restart-mpv').onclick = (e) => { e.preventDefault(); restartMpv() }
 $('open-options').onclick = (e) => { e.preventDefault(); chrome.runtime.openOptionsPage() }
 
 window.addEventListener('pagehide', () => { if (bridge) bridge.close() })

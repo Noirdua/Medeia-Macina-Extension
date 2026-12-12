@@ -78,7 +78,8 @@ def env():
     yield e
     mpv.terminate()
     mpv.wait(timeout=10)
-    shutil.rmtree(tmp, ignore_errors=True)
+    if not os.environ.get("KEEP_TMP"):
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def wait_for(fn, timeout=10.0):
@@ -183,3 +184,37 @@ def test_youtube_page_url_is_resolved_like_medeia_and_plays(env):
         assert "Access-Key" not in json.dumps(st)
     finally:
         h.close()
+
+
+
+def test_stuck_mpv_holding_the_pipe_is_replaced_on_play(env):
+    """A real mpv frozen with SIGSTOP: socket accepts connections but never answers (the 'mpv busy' state)."""
+    import signal
+
+    sock = env["MEDEIA_MPV_IPC"]
+    stuck = subprocess.Popen(["pgrep", "-f", "--", "--input-ipc-server=" + sock], stdout=subprocess.PIPE, text=True).communicate()[0].split()
+    assert stuck
+    for pid in stuck:
+        os.kill(int(pid), signal.SIGSTOP)
+    h = HostProc(env)
+    try:
+        t0 = time.time()
+        r = h.call("play", mode="replace", items=[{"url": "av://lavfi:sine=frequency=440:duration=30", "title": "tone"}])
+        took = time.time() - t0
+        assert r["ok"], r
+        assert took < 15, took
+        st = wait_for(lambda: (lambda s: s if s.get("running") and s.get("duration") else None)(h.call("status")), 15)
+        assert st and st["running"], st
+    finally:
+        for pid in stuck:
+            try:
+                os.kill(int(pid), signal.SIGCONT)
+            except OSError:
+                pass
+        try:
+            h.call("control", action="stop")
+        except Exception:
+            pass
+        subprocess.run(["pkill", "-f", "--", "--input-ipc-server=" + sock])
+        h.close()
+

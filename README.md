@@ -80,3 +80,19 @@ npm run build         # dist/medeia-macina-extension.zip
 2. The popup shows `Could not play: <reason>` when yt-dlp fails, and `mpv did not start playing` when mpv ends up idle with errors in its log.
 3. The host never starts mpv except for an explicit play, and never restarts it after you close it. Closing mpv logs `mpv pid=N exited with code C`.
 4. mpv started by the host is launched with `--script-opts=medeia-python_path=<host python>,medeia-cli_path=...` so Medeia's Lua helper uses the same interpreter as the host (not a bare `python` from PATH).
+
+## "mpv is busy" / mpv stuck or closed (v0.3.1)
+
+- Every play first **probes** mpv with one IPC round trip (2 s): `ok`, `absent`, or `unresponsive` (the pipe accepts a connection but mpv never answers, e.g. an mpv whose window closed but whose process is still alive).
+- An unresponsive mpv gets 3 s, then the host kills the mpv process(es) that own `\\.\pipe\mpv-medios-macina` (`taskkill /PID … /T /F`) and starts a fresh one. An `mpv.exe` that owns the pipe name without serving it is killed the same way. The popup has a **Restart mpv** button whenever mpv is reported stuck.
+- The popup's "mpv is busy…" line shows seconds and clears itself as soon as mpv answers; after 12 s without a reply it becomes "mpv is not responding" with the Restart button.
+- yt-dlp resolve has a hard 45 s deadline with a clear error; a newer play supersedes an older one still resolving (the old one can no longer load over it); googlevideo readiness checks run in parallel with a 4 s cap.
+- mpv is started with `--network-timeout=20` and, on Windows, with `CREATE_BREAKAWAY_FROM_JOB` (falls back if the browser's job forbids it) so closing the popup cannot take mpv down with the host.
+- Each stage logs its timing: `mpv probe before play`, `play: mpv ready in`, `ytdlp resolve: helper module ready in … (yt-dlp <version>)`, `ytdlp resolve ok in`, `post-play (ytdlp): PLAYING Xs after loadfile, Ys after the play request`, `mpv NOT RESPONDING`, `recovering stuck mpv`; the helper log adds `yt-dlp extract took` and `url-ready #i … in`.
+
+Manual cleanup if something is still stuck (PowerShell):
+
+```powershell
+taskkill /IM mpv.exe /T /F
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'medeia_host.py|pipeline_helper.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+```
