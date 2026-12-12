@@ -4,7 +4,7 @@ Browser extension (Manifest V3, Edge and Chrome) that drives **mpv through Medei
 
 - Search your Hydrus library by tags (audio-only toggle), see title/artist/album and thumbnails, and **play or queue** results (one, or all) in mpv.
 - Control mpv from the popup: play/pause, previous/next, ±10 s, seek bar, volume, now playing and the playlist (click an entry to jump to it).
-- Right-click menu: **Play this page in mpv** (YouTube etc., mpv uses yt-dlp), **Play / Queue link in mpv**, **Send page/link to Hydrus** (runs Medeia's `file -download -url … | file -add -plugin hydrusnetwork -instance rpi` one-shot; the result shows up as an mpv OSD and in `Medeia-Macina\Log\medeia-oneshot-*.log`).
+- Right-click menu: **Play this page in mpv** (YouTube etc.: the host resolves the page URL with Medeia's own yt-dlp plugin, the same path the Medeia mpv UI uses, instead of mpv's built-in ytdl hook), **Play / Queue link in mpv**, **Send page/link to Hydrus** (runs Medeia's `file -download -url … | file -add -plugin hydrusnetwork -instance rpi` one-shot; the result shows up as an mpv OSD and in `Medeia-Macina\Log\medeia-oneshot-*.log`).
 
 It replaces the playback side of [hydrusnetwork-player](https://github.com/Noirdua/hydrusnetwork-player) and its open-in-mpv userscript: no web server, `mpv-handler://` registration, or userscript manager is needed.
 
@@ -54,6 +54,7 @@ Uninstall with `scripts\uninstall-host.ps1` and remove the extension.
 | What | Where |
 | --- | --- |
 | Native host log (rotating, about 1 MB x 3, access keys stripped) | `<Medeia-Macina>\Log\medeia-extension-host.log` |
+| mpv's own log (yt-dlp/ffmpeg errors, load failures; written by every mpv the host starts) | `<Medeia-Macina>\Log\mpv-extension.log` |
 | One-shot runs ("Send to Hydrus") | `<Medeia-Macina>\Log\medeia-oneshot-*.log` |
 | Extension log (last 500 entries: host connects/disconnects, errors, Hydrus failures) | `chrome.storage.local`, shown in the report |
 
@@ -72,3 +73,10 @@ python -m pytest -q   # host protocol tests; the mpv integration test needs mpv 
 python scripts/measure_host.py spawn|port|idle [secs]   # host CPU / spawns per minute
 npm run build         # dist/medeia-macina-extension.zip
 ```
+
+## "mpv opens but the video never starts"
+
+1. Open **Settings → Bug report → Download log**; the report now includes the mpv log (`Log\mpv-extension.log`) and the host's `play ...`, `ytdlp resolve ...`, `mpv pid=... argv=...`, `post-play check` lines.
+2. The popup shows `Could not play: <reason>` when yt-dlp fails, and `mpv did not start playing` when mpv ends up idle with errors in its log.
+3. The host never starts mpv except for an explicit play, and never restarts it after you close it. Closing mpv logs `mpv pid=N exited with code C`.
+4. mpv started by the host is launched with `--script-opts=medeia-python_path=<host python>,medeia-cli_path=...` so Medeia's Lua helper uses the same interpreter as the host (not a bare `python` from PATH).

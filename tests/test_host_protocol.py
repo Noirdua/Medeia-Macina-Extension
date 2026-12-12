@@ -32,6 +32,14 @@ def unframe_all(data: bytes):
     return out
 
 
+class _EarlyProc:
+    pid = 4242
+    args = ["mpv", "--idle=yes"]
+
+    def wait(self, timeout=None):
+        return 0
+
+
 class FakeMpv:
     def __init__(self, running=True):
         self.running = running
@@ -45,9 +53,11 @@ class FakeMpv:
     def is_running(self):
         return self.running
 
-    def start(self):
+    def start(self, extra_args=None, **kw):
         self.started = True
         self.running = True
+        self.extra_args = list(extra_args or [])
+        return _EarlyProc()
 
     def wait_for_ipc(self, retries=0, delay_seconds=0):
         return True
@@ -164,6 +174,10 @@ def test_status_redacts_access_key(tmp_path):
 
 class FakeProc:
     pid = 4242
+    args = ["mpv", "--idle=yes"]
+
+    def wait(self, timeout=None):
+        return 0
 
 
 def test_send_to_hydrus_runs_oneshot_pipeline(tmp_path):
@@ -212,3 +226,251 @@ def test_real_process_speaks_protocol(tmp_path):
     r1, r2 = unframe_all(proc.stdout)
     assert r1 == {"id": 9, "ok": False, "error": "unknown op: bogus"}
     assert r2["id"] == 10 and not r2["ok"]
+
+
+# ---- v0.3: YouTube resolve, mpv logging, busy status, never-respawn ---------------------------
+
+YT = "https://www.youtube.com/watch?v=abc123&list=PLx&t=30s"
+
+
+@pytest.mark.parametrize("url,expected", [
+    (YT, True),
+    ("https://youtu.be/abc?t=5", True),
+    ("https://music.youtube.com/watch?v=a", True),
+    ("https://rr3---sn.googlevideo.com/videoplayback?x=1", False),
+    ("https://vimeo.com/1", False),
+    ("http://127.0.0.1:45869/get_files/file?file_id=1", False),
+    ("ftp://youtube.com/x", False),
+    ("", False),
+])
+def test_is_ytdlp_url(url, expected):
+    assert mh.is_ytdlp_url(url) is expected
+
+
+class FakePH:
+    """Stands in for Medeia's pipeline_helper: records the url, drives _HELPER_SEND like the real op."""
+
+    def __init__(self, result):
+        self.result = result
+        self.urls = []
+        self._HELPER_SEND = None
+
+    def _run_op(self, op, payload):
+        assert op == "ytdlp-resolve"
+        self.urls.append(payload["url"])
+        if self.result.get("success"):
+            assert self._HELPER_SEND(["loadfile", "https://googlevideo/x", "replace", -1, {"ytdl": "no"}], "load")
+        return self.result
+
+
+def collect_events(host):
+    events = []
+    host.emit = events.append
+    return events
+
+
+def wait_event(events, name, timeout=5):
+    import time as _t
+
+    end = _t.time() + timeout
+    while _t.time() < end:
+        for e in events:
+            if e.get("event") == name:
+                return e
+        _t.sleep(0.02)
+    raise AssertionError("no %s event in %r" % (name, events))
+
+
+def test_youtube_play_goes_through_medeia_resolver_with_raw_url(tmp_path):
+    host, mpv, _ = make_host(tmp_path, FakeMpv(running=False))
+    ph = FakePH({"success": True})
+    host._ph = ph
+    events = collect_events(host)
+    reply = host.handle({"id": 1, "op": "play", "mode": "replace", "items": [{"url": YT, "title": "tab title"}]})
+    assert reply["ok"] and reply["resolving"] == 1 and reply["loaded"] == 0
+    ev = wait_event(events, "play-result")
+    assert ev["ok"] is True
+    assert ph.urls == [YT]  # not mangled: &list= and &t= intact
+    # no plain loadfile of the page url (that would use mpv's ytdl_hook)
+    assert not any(c[0] == "loadfile" and c[1] == YT for c in mpv.sent)
+    assert any(c[0] == "loadfile" and c[1].startswith("https://googlevideo") for c in mpv.sent)
+
+
+def test_youtube_resolve_failure_is_reported_to_popup(tmp_path):
+    host, mpv, _ = make_host(tmp_path, FakeMpv(running=False))
+    host._ph = FakePH({"success": False, "error": "yt-dlp failed: Sign in to confirm you're not a bot"})
+    events = collect_events(host)
+    assert host.handle({"id": 1, "op": "play", "items": [{"url": YT}]})["ok"]
+    ev = wait_event(events, "play-result")
+    assert ev["ok"] is False and "Sign in" in ev["error"]
+
+
+def test_youtube_resolver_crash_is_reported(tmp_path):
+    host, _, _ = make_host(tmp_path, FakeMpv(running=False))
+
+    class Boom(FakePH):
+        def _run_op(self, op, payload):
+            raise RuntimeError("yt_dlp import failed")
+
+    host._ph = Boom({})
+    events = collect_events(host)
+    host.handle({"id": 1, "op": "play", "items": [{"url": YT}]})
+    ev = wait_event(events, "play-result")
+    assert ev["ok"] is False and "yt_dlp import failed" in ev["error"]
+
+
+def test_append_and_non_youtube_use_plain_loadfile(tmp_path):
+    host, mpv, _ = make_host(tmp_path)
+    host._ph = FakePH({"success": True})
+    host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": YT}]})
+    host.handle({"id": 2, "op": "play", "items": [{"url": "http://h/a.mp3"}]})
+    assert [c[1] for c in mpv.sent if c[0] == "loadfile"] == [YT, "http://h/a.mp3"]
+    assert host._ph.urls == []
+
+
+def test_mpv_start_gets_log_file_and_python_script_opts(tmp_path):
+    seen = {}
+
+    class Mod:
+        @staticmethod
+        def _check_mpv_availability():
+            return True, ""
+
+    host, mpv, root = make_host(tmp_path, FakeMpv(running=False))
+    host._mpv_factory = None
+    host.mpv = lambda msg=None: mpv
+    host.medeia_root = lambda msg=None: root
+    host.python_exe = lambda msg=None: "C:\\Forgejo\\Medios-Macina\\.venv\\Scripts\\python.exe"
+    host.ensure_running({})
+    args = mpv.extra_args
+    assert any(a.startswith("--log-file=") and a.endswith("mpv-extension.log") for a in args)
+    assert any(a.startswith("--msg-level=") and "ytdl_hook=v" in a for a in args)
+    so = [a for a in args if a.startswith("--script-opts=")][0]
+    assert "medeia-python_path=C:/Forgejo/Medios-Macina/.venv/Scripts/python.exe" in so
+    assert "medeia-cli_path=" in so
+
+
+def test_mpv_exit_code_is_logged(tmp_path, caplog):
+    host, _, _ = make_host(tmp_path)
+
+    class P:
+        pid = 77
+        args = ["mpv", "--x"]
+
+        def wait(self):
+            return 3
+
+    import logging
+    import time
+
+    with caplog.at_level(logging.INFO, logger=mh.log.name):
+        host._track_mpv(P())
+        end = time.time() + 3
+        while time.time() < end and "exited with code 3" not in caplog.text:
+            time.sleep(0.02)
+    assert "pid=77" in caplog.text and "exited with code 3" in caplog.text
+
+
+def test_only_play_starts_mpv(tmp_path):
+    host, mpv, _ = make_host(tmp_path, FakeMpv(running=False))
+    for op in ("status", "ping", "get_logs"):
+        host.handle({"id": 1, "op": op})
+    host.handle({"id": 2, "op": "control", "action": "pause"})
+    host.handle({"id": 3, "op": "watch"})
+    import time
+
+    time.sleep(0.3)
+    host.shutdown()
+    assert mpv.started is False
+
+
+def test_watch_treats_no_response_as_busy_not_dead(tmp_path):
+    host, _, _ = make_host(tmp_path)
+    events = collect_events(host)
+
+    def slow(*a, **k):
+        raise ConnectionError("no response for media-title")
+
+    host.snapshot = slow
+    host.handle({"id": 1, "op": "watch"})
+    ev = wait_event(events, "status")
+    host.shutdown()
+    assert ev.get("busy") is True and ev.get("running") is True and "error" not in ev
+
+
+def test_mpv_log_errors_extracts_ytdlp_failures(tmp_path):
+    f = tmp_path / "mpv.log"
+    f.write_text("old ERROR ignored\n")
+    mark = f.stat().st_size
+    f.write_text(f.read_text() + "[cplayer] playing\n[ytdl_hook] ERROR: [youtube] x: Sign in to confirm you're not a bot\n"
+                 "[ytdl_hook] youtube-dl failed: unexpected error occurred\n[cplayer] Failed to recognize file format.\n"
+                 "[x] Hydrus-Client-API-Access-Key=SECRET failed\n")
+    errs = mh.mpv_log_errors(f, mark)
+    assert any("Sign in" in e for e in errs) and not any("old ERROR" in e for e in errs)
+    assert "SECRET" not in " ".join(errs)
+
+
+def test_post_play_check_warns_when_mpv_goes_idle_with_errors(tmp_path):
+    host, mpv, root = make_host(tmp_path)
+    mpv.props["idle-active"] = True
+    log_path = root / "Log" / "mpv-extension.log"
+    log_path.parent.mkdir()
+    log_path.write_text("")
+    host.mpv_log_path = lambda msg=None: log_path
+    log_path.write_text("[ytdl_hook] ERROR: unable to download\n")
+    events = collect_events(host)
+
+    class Stop:
+        def wait(self, t):
+            return False
+
+    host._stop = Stop()
+    host._post_play_check({}, "ytdlp", 0)
+    ev = wait_event(events, "play-warning")
+    assert ev["idle"] is True and "unable to download" in " ".join(ev["errors"])
+
+
+def test_get_logs_includes_mpv_log(tmp_path):
+    host, _, root = make_host(tmp_path)
+    (root / "Log").mkdir()
+    (root / "Log" / "mpv-extension.log").write_text("[cplayer] hello mpv\n")
+    out = host.handle({"id": 1, "op": "get_logs"})
+    assert "hello mpv" in out["mpv_log"] and out["mpv_log_path"].endswith("mpv-extension.log")
+
+
+def test_get_hydrus_instance_from_medeia_config(tmp_path, monkeypatch):
+    import types
+
+    host, _, _ = make_host(tmp_path)
+    host._import_medeia = lambda root: None
+    cfg = {"plugin": {"hydrusnetwork": {"rpi": {"NAME": "rpi", "URL": "http://100.1.1.1:45899", "API": "KEYVALUE"}}}}
+    mod = types.ModuleType("SYS.config")
+    mod.load_config = lambda: cfg
+    monkeypatch.setitem(sys.modules, "SYS", types.ModuleType("SYS"))
+    monkeypatch.setitem(sys.modules, "SYS.config", mod)
+    out = host.handle({"id": 1, "op": "get_hydrus_instance", "instance": "rpi"})
+    assert out["ok"] and out["url"] == "http://100.1.1.1:45899" and out["api_key"] == "KEYVALUE"
+    bad = host.handle({"id": 2, "op": "get_hydrus_instance", "instance": "nope"})
+    assert bad["ok"] is False
+
+
+def test_one_shot_caller_eof_does_not_abandon_a_running_resolve(tmp_path):
+    """Context menu uses sendNativeMessage: the port closes right after the reply."""
+    import threading
+    import time
+
+    host, mpv, _ = make_host(tmp_path, FakeMpv(running=False))
+    gate = threading.Event()
+
+    class SlowPH(FakePH):
+        def _run_op(self, op, payload):
+            gate.wait(5)
+            return super()._run_op(op, payload)
+
+    host._ph = SlowPH({"success": True})
+    out = io.BytesIO()
+    threading.Timer(0.5, gate.set).start()
+    t0 = time.time()
+    mh.serve(io.BytesIO(frame({"id": 1, "op": "play", "items": [{"url": YT}]})), out, host)
+    assert time.time() - t0 >= 0.4  # waited for the resolver
+    assert any(c[0] == "loadfile" and c[1].startswith("https://googlevideo") for c in mpv.sent)

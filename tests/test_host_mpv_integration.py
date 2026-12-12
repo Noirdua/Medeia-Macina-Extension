@@ -64,7 +64,9 @@ def env():
     (root / "plugins").mkdir()
     if (BASE / "plugins" / "__init__.py").exists():
         shutil.copy2(BASE / "plugins" / "__init__.py", root / "plugins" / "__init__.py")
-    shutil.copytree(PLUGIN / "mpv", root / "plugins" / "mpv", ignore=shutil.ignore_patterns("__pycache__"))
+    for child in PLUGIN.iterdir():
+        if child.is_dir() and (child / "__init__.py").exists():
+            shutil.copytree(child, root / "plugins" / child.name, ignore=shutil.ignore_patterns("__pycache__"))
     sock = str(tmp / "mpv.sock")
     mpv = subprocess.Popen(["mpv", "--idle=yes", "--no-config", "--vo=null", "--ao=null", "--input-ipc-server=" + sock],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -143,3 +145,41 @@ def _cpu(pid):
     with open("/proc/%d/stat" % pid) as f:
         parts = f.read().rsplit(")", 1)[1].split()
     return (int(parts[11]) + int(parts[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def _network_and_ytdlp():
+    try:
+        import yt_dlp  # noqa: F401
+        import urllib.request
+
+        urllib.request.urlopen("https://www.youtube.com", timeout=5).read(10)
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _network_and_ytdlp(), reason="needs network + yt_dlp in the test interpreter")
+def test_youtube_page_url_is_resolved_like_medeia_and_plays(env):
+    url = "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=5&list=PLnonexistent0000"
+    h = HostProc(env)
+    try:
+        r = h.call("play", mode="replace", items=[{"url": url, "title": "ignored tab title"}])
+        assert r["ok"] and r["resolving"] == 1, r
+        ev = None
+        end = time.time() + 90
+        import select
+
+        while time.time() < end and ev is None:
+            ready, _, _ = select.select([h.p.stdout], [], [], 1.0)
+            if ready:
+                (n,) = struct.unpack("<I", h.p.stdout.read(4))
+                m = json.loads(h.p.stdout.read(n))
+                if m.get("event") == "play-result":
+                    ev = m
+        assert ev and ev["ok"], ev
+        st = wait_for(lambda: (lambda s: s if s.get("duration") and "zoo" in (s.get("media_title") or "") else None)(h.call("status")), 30)
+        assert st, h.call("status")
+        assert st["duration"] > 10
+        assert "Access-Key" not in json.dumps(st)
+    finally:
+        h.close()

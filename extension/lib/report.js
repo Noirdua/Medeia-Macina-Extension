@@ -18,6 +18,7 @@ export function buildReport({ manifest, userAgent, settings, ring, host, hostErr
   if (host) {
     parts.push(`host version: ${host.host_version}  platform: ${host.platform}\npython: ${host.executable}\nmedeia: ${host.medeia_path || host.medeia_error || '?'}`)
     parts.push(`\n-- host log: ${host.host_log_path} --\n${host.host_log || '(empty)'}`)
+    parts.push(`\n-- mpv log (yt-dlp / ffmpeg errors land here): ${host.mpv_log_path || '(none)'} --\n${host.mpv_log || '(empty)'}`)
     parts.push(`\n-- newest one-shot log: ${host.oneshot_log_path || '(none)'} --\n${host.oneshot_log || ''}`)
   } else {
     parts.push(`host unavailable: ${hostError || 'unknown'}`)

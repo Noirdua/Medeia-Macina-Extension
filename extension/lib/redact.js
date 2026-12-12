@@ -12,7 +12,8 @@ export function redact(text) {
 
 export function redactSettings(settings) {
   const out = { ...(settings || {}) }
-  if (out.hydrusKey) out.hydrusKey = `REDACTED(${String(out.hydrusKey).length} chars)`
+  // Never the key itself, but say whether one is set: an EMPTY key is a common cause of "won't play".
+  if ('hydrusKey' in out) out.hydrusKey = out.hydrusKey ? `set (${String(out.hydrusKey).length} chars)` : 'EMPTY'
   for (const k of Object.keys(out)) if (typeof out[k] === 'string' && k !== 'hydrusKey') out[k] = redact(out[k])
   return out
 }

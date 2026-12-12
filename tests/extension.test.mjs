@@ -23,7 +23,7 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.2.0')
+  assert.equal(manifest.version, '0.3.0')
   assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {
@@ -140,6 +140,29 @@ test('redactSettings hides the key and scrubs other fields', () => {
   assert.ok(!JSON.stringify(out).includes('abcd1234'))
   assert.ok(!JSON.stringify(out).includes('zzz'))
   assert.equal(out.hydrusUrl, 'http://h')
+  assert.equal(out.hydrusKey, 'set (8 chars)')
+  assert.equal(redactSettings({ hydrusKey: '' }).hydrusKey, 'EMPTY')
+  assert.equal(redactSettings({}).hydrusKey, undefined)
+})
+
+test('loopbackWarning flags 127.0.0.1 / localhost only', () => {
+  assert.match(hy.loopbackWarning('http://127.0.0.1:45869'), /another machine/)
+  assert.match(hy.loopbackWarning('http://localhost:1/'), /this computer/)
+  assert.equal(hy.loopbackWarning('http://100.115.180.25:45899'), '')
+  assert.equal(hy.loopbackWarning('garbage'), '')
+})
+
+test('checkFileFetch fetches a file url with the key and reports HTTP failures', async () => {
+  const seen = []
+  const mk = (fileStatus) => async (url) => {
+    seen.push(String(url))
+    if (String(url).includes('search_files')) return { ok: true, status: 200, json: async () => ({ file_ids: [7] }), text: async () => '' }
+    return { ok: fileStatus === 200 || fileStatus === 206, status: fileStatus, text: async () => 'nope' }
+  }
+  const cfg = { hydrusUrl: 'http://h:1', hydrusKey: 'SEKRET' }
+  assert.deepEqual(await new hy.HydrusClient(cfg, mk(206)).checkFileFetch(), { ok: true })
+  assert.ok(seen.some((u) => u.includes('/get_files/file?file_id=7') && u.includes('Hydrus-Client-API-Access-Key=SEKRET')))
+  await assert.rejects(new hy.HydrusClient(cfg, mk(403)).checkFileFetch(), /HTTP 403/)
 })
 
 test('ring buffer keeps only the last RING_MAX entries', () => {
@@ -153,14 +176,14 @@ test('ring buffer keeps only the last RING_MAX entries', () => {
 test('bug report contains the pieces and never the key', () => {
   const key = 'cafebabe'.repeat(8)
   const text = buildReport({
-    manifest: { version: '0.2.0' },
+    manifest: { version: '0.3.0' },
     userAgent: 'Edg/130',
     settings: { hydrusKey: key, hydrusUrl: 'http://h:45869' },
     ring: [{ t: '2026-12-11T00:00:00Z', level: 'error', source: 'popup', msg: `GET ?Hydrus-Client-API-Access-Key=${key} failed` }],
-    host: { host_version: '0.2.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok' },
+    host: { host_version: '0.3.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, mpv_log_path: 'C:/m/Log/mpv-extension.log', mpv_log: '[ytdl_hook] ERROR: boom', oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok' },
   })
   assert.ok(!text.includes(key))
-  for (const want of ['0.2.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'popup']) assert.ok(text.includes(want), want)
+  for (const want of ['0.3.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'mpv-extension.log', 'ytdl_hook] ERROR: boom', 'popup']) assert.ok(text.includes(want), want)
   assert.ok(buildReport({ manifest: {}, userAgent: 'x', settings: {}, ring: [], hostError: 'not found' }).includes('host unavailable: not found'))
 })
 

@@ -64,6 +64,16 @@ export function describeFile(meta) {
   }
 }
 
+// A loopback Hydrus URL is a classic: it only works when Hydrus runs on this very PC.
+export function loopbackWarning(url) {
+  try {
+    const h = new URL(baseUrl(url)).hostname
+    if (h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]')
+      return `The Hydrus URL points at this computer (${h}). If Hydrus runs on another machine (e.g. a Raspberry Pi), use its address instead, e.g. http://<pi-ip>:45899.`
+  } catch { /* ignore */ }
+  return ''
+}
+
 export function displayTitle(f) {
   return [f.artist, f.title].filter(Boolean).join(' - ')
 }
@@ -98,6 +108,21 @@ export class HydrusClient {
 
   async verify() {
     return this.get('/verify_access_key')
+  }
+
+  // Can mpv actually fetch a file? Same URL shape as play (key in the query), 1 byte only.
+  async checkFileFetch() {
+    const ids = await this.search('', { audioOnly: false, limit: 1 })
+    if (!ids.length) return { ok: true, note: 'no files to test with' }
+    const url = fileUrl(this.cfg, ids[0])
+    let res
+    try {
+      res = await this.fetch(url, { headers: { Range: 'bytes=0-0' } })
+    } catch (e) {
+      throw new Error(`file fetch network error: ${redact(e && e.message)}`)
+    }
+    if (!(res.ok || res.status === 206)) throw new Error(`file fetch failed (HTTP ${res.status}) - the key may lack the "import and edit" / "search" permissions`)
+    return { ok: true }
   }
 
   async search(text, opts) {
