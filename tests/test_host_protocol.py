@@ -613,3 +613,12 @@ def test_mpv_log_errors_ignores_verbose_chatter(tmp_path):
                  "[   1.500][e][ffmpeg] https: HTTP error 403 Forbidden\n")
     errs = mh.mpv_log_errors(f, 0)
     assert errs == ["[   1.500][e][ffmpeg] https: HTTP error 403 Forbidden"]
+
+
+def test_get_logs_includes_helper_and_lua_logs(tmp_path):
+    host, _, root = make_host(tmp_path)
+    (root / "Log").mkdir()
+    (root / "Log" / "medeia-mpv-helper.log").write_text("[watch] mpv core NOT answering since 23:53:36\n")
+    (root / "Log" / "medeia-mpv-lua.log").write_text("lua line\n")
+    out = host.handle({"id": 1, "op": "get_logs"})
+    assert "NOT answering" in out["helper_log"] and "lua line" in out["lua_log"]

@@ -23,7 +23,7 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.3.1')
+  assert.equal(manifest.version, '0.3.2')
   assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {
@@ -180,10 +180,10 @@ test('bug report contains the pieces and never the key', () => {
     userAgent: 'Edg/130',
     settings: { hydrusKey: key, hydrusUrl: 'http://h:45869' },
     ring: [{ t: '2026-12-11T00:00:00Z', level: 'error', source: 'popup', msg: `GET ?Hydrus-Client-API-Access-Key=${key} failed` }],
-    host: { host_version: '0.3.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, mpv_log_path: 'C:/m/Log/mpv-extension.log', mpv_log: '[ytdl_hook] ERROR: boom', oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok' },
+    host: { host_version: '0.3.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, mpv_log_path: 'C:/m/Log/mpv-extension.log', mpv_log: '[ytdl_hook] ERROR: boom', oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok', helper_log_path: 'C:/m/Log/medeia-mpv-helper.log', helper_log: '[watch] mpv core NOT answering since 23:53:36', lua_log_path: 'C:/m/Log/medeia-mpv-lua.log', lua_log: 'lua ok' },
   })
   assert.ok(!text.includes(key))
-  for (const want of ['0.3.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'mpv-extension.log', 'ytdl_hook] ERROR: boom', 'popup']) assert.ok(text.includes(want), want)
+  for (const want of ['0.3.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'mpv-extension.log', 'medeia-mpv-helper.log', 'mpv core NOT answering', 'medeia-mpv-lua.log', 'ytdl_hook] ERROR: boom', 'popup']) assert.ok(text.includes(want), want)
   assert.ok(buildReport({ manifest: {}, userAgent: 'x', settings: {}, ring: [], hostError: 'not found' }).includes('host unavailable: not found'))
 })
 

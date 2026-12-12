@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.3.1"
+HOST_VERSION = "0.3.2"
 # Timeouts (seconds). Everything that can hang has a short deadline and a clear error.
 PROBE_TIMEOUT = 2.0        # one IPC round trip to decide ok / absent / unresponsive
 UNRESPONSIVE_GRACE = 3.0   # how long an unresponsive mpv may stay busy before play recovers it
@@ -857,7 +857,7 @@ class Host:
                                 pass
                             log.warning("mpv NOT RESPONDING for %.0fs (pipe open, no reply); owner pids=%s", age, pids)
                             self.emit({"event": "status", "ok": True, "running": False, "unresponsive": True, "busy_seconds": round(age),
-                                       "error": "mpv is not responding (no reply for %.0fs). Click Restart mpv, or run: taskkill /IM mpv.exe /F" % age})
+                                       "error": "mpv is not responding (no reply for %.0fs). If you are dragging the mpv window, release it; otherwise click Restart mpv, or run: taskkill /IM mpv.exe /F" % age})
                     else:
                         delay = min(10.0, self._watch_interval * (2 ** min(failures, 4)))
                         log.warning("watch poll failed (%d): %s", failures, exc)
@@ -945,6 +945,11 @@ class Host:
         try:
             root = self.medeia_root(msg)
             out["medeia_path"] = str(root)
+            # mpv-side logs: the helper's [watch]/[ytdlp-resolve] timings and the Lua log
+            for key, name in (("helper_log", "medeia-mpv-helper.log"), ("lua_log", "medeia-mpv-lua.log")):
+                p = root / "Log" / name
+                out[key + "_path"] = str(p)
+                out[key] = tail_file(p, max_bytes // 2)
             logs = sorted((root / "Log").glob("medeia-oneshot-*.log"), key=lambda p: p.stat().st_mtime)
             if logs:
                 out["oneshot_log_path"] = str(logs[-1])
