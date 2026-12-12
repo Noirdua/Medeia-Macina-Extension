@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Medeia-Macina settings</title>
+<style>body{font:14px system-ui,sans-serif;max-width:640px;margin:24px auto} label{display:block;margin:10px 0 2px} input[type=text],input[type=password]{width:100%;padding:6px} .small{color:#666;font-size:12px} #status{margin-top:12px;white-space:pre-wrap}</style>
+</head><body>
+<h2>Medeia-Macina</h2>
+<label>Hydrus API URL</label><input type="text" id="hydrusUrl" placeholder="http://192.168.1.50:45869">
+<label>Hydrus access key</label><input type="password" id="hydrusKey">
+<div class="small">Stored only in this browser (chrome.storage.local). Media URLs passed to mpv carry the key as a query parameter.</div>
+<label>Hydrus instance name in Medeia (for "Send to Hydrus")</label><input type="text" id="hydrusInstance" placeholder="rpi">
+<label>Medeia-Macina folder</label><input type="text" id="medeiaPath" placeholder="C:\Users\you\Medeia-Macina">
+<label>Python for Medeia commands (optional)</label><input type="text" id="pythonPath" placeholder="C:\Users\you\Medeia-Macina\.venv\Scripts\python.exe">
+<div class="small">Empty = values written by the native host installer.</div>
+<label><input type="checkbox" id="audioOnly"> Search audio only by default</label>
+<p><button id="save">Save</button> <button id="test">Test connection</button></p>
+<div id="status"></div>
+<script type="module" src="options.js"></script>
+</body></html>

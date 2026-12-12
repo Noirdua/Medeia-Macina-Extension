@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="popup.css"><title>Medeia-Macina</title></head>
+<body>
+  <div id="host-missing" class="banner" hidden>
+    <b>Native host not installed.</b>
+    <ol>
+      <li>Open PowerShell in the <code>Medeia-Macina-Extension</code> folder.</li>
+      <li>Run <code>powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina"</code></li>
+      <li>Restart Edge, then reopen this popup.</li>
+    </ol>
+    <div class="small" id="host-error"></div>
+  </div>
+  <div id="error" class="error" hidden></div>
+
+  <section id="now">
+    <div class="title" id="np-title">Nothing playing</div>
+    <div class="small" id="np-time"></div>
+    <input type="range" id="seek" min="0" max="100" value="0">
+    <div class="controls">
+      <button data-a="prev" title="Previous">⏮</button>
+      <button data-a="seekback" title="-10s">⏪</button>
+      <button data-a="toggle" id="toggle" title="Play/Pause">⏯</button>
+      <button data-a="seekfwd" title="+10s">⏩</button>
+      <button data-a="next" title="Next">⏭</button>
+      <input type="range" id="volume" min="0" max="130" value="100" title="Volume">
+    </div>
+  </section>
+
+  <section id="search-box">
+    <form id="search-form">
+      <input id="q" placeholder="tags, comma separated (artist:foo, album:bar)">
+      <button type="submit">Search</button>
+    </form>
+    <label class="small"><input type="checkbox" id="audio-only" checked> audio only</label>
+    <span class="small"><a href="#" id="play-all">Play all</a> · <a href="#" id="queue-all">Queue all</a> · <a href="#" id="open-options">Settings</a></span>
+    <ul id="results"></ul>
+  </section>
+
+  <details><summary class="small">Playlist</summary><ol id="playlist"></ol></details>
+  <script type="module" src="popup.js"></script>
+</body></html>

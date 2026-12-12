@@ -1,0 +1,7 @@
+host/host_config.json
+host/medeia_host.bat
+host/com.medeia.macina.json
+dist/
+node_modules/
+__pycache__/
+*.pem

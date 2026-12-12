@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Medeia-Macina",
+  "version": "0.1.0",
+  "description": "Browse Hydrus and play it (or any page) in mpv through Medeia-Macina.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+CNE6T+cbMkd8UFdv0Ox+yd01v4d/MSNzNNZTxaf9G5L1mdHlTbuZmMpTnUncaaLBCw788YZlCelcY57oZLxyFMzcZOKHYWIjA89ttQRXhIIF4iefvt1Em9ApXe3JFTZkU4yTCPFFWt3QPu5no5lRAgijM/pvuxJgIaSJ1EHhxZtnOmta0ra9/S+O9D10iu0Pgo2y520TYs3X0VqyA9hEMrSMiDwCI0gwjfjGLzn9bI7MAZw8db8fOSWDVupqCywCPMSPcWTSVoApGLZKl/v8eVuVuQA4ORaNfK96rM0I2aPrFDofipTJd0L2xYheOUvqIDzdHJ7h5kL/HrSuSYafwIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "storage", "contextMenus", "activeTab"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Medeia-Macina" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "icons": { "128": "icon128.png" }
+}

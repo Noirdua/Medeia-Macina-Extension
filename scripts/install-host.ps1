@@ -1,0 +1,57 @@
+<#
+Registers the Medeia-Macina native messaging host for Edge and Chrome (current user).
+
+  powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina"
+
+Optional: -PythonPath <python.exe> (default: <Medeia>\.venv\Scripts\python.exe, then py/python on PATH)
+          -ExtensionId <id>     (default: the fixed id from extension\manifest.json "key")
+#>
+param(
+  [Parameter(Mandatory = $true)][string]$MedeiaPath,
+  [string]$PythonPath = "",
+  [string]$ExtensionId = "mkocmimaopednlkdnfdedaaphnkhijab"
+)
+$ErrorActionPreference = "Stop"
+$HostName = "com.medeia.macina"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$HostDir = Join-Path $RepoRoot "host"
+
+$MedeiaPath = (Resolve-Path $MedeiaPath).Path
+if (-not (Test-Path (Join-Path $MedeiaPath "scripts\cli_entry.py"))) { throw "Not a Medeia-Macina checkout: $MedeiaPath" }
+if (-not (Test-Path (Join-Path $MedeiaPath "plugins\mpv\mpv_ipc.py"))) { Write-Warning "Medeia mpv plugin not found under $MedeiaPath\plugins\mpv (install it with .plugin -add mpv)" }
+
+if (-not $PythonPath) {
+  $venv = Join-Path $MedeiaPath ".venv\Scripts\python.exe"
+  if (Test-Path $venv) { $PythonPath = $venv }
+  elseif (Get-Command py -ErrorAction SilentlyContinue) { $PythonPath = (& py -3 -c "import sys; print(sys.executable)").Trim() }
+  else { $PythonPath = (Get-Command python -ErrorAction Stop).Source }
+}
+if (-not (Test-Path $PythonPath)) { throw "Python not found: $PythonPath" }
+
+# Host settings (read by host\medeia_host.py; the extension's Settings override them).
+function Write-NoBom([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false)) }
+Write-NoBom (Join-Path $HostDir "host_config.json") (@{ medeia_path = $MedeiaPath; python_path = $PythonPath } | ConvertTo-Json)
+
+# Launcher: browsers start this with stdin/stdout as the message pipe.
+$bat = Join-Path $HostDir "medeia_host.bat"
+Set-Content -Encoding ASCII -Path $bat -Value @('@echo off', ('"{0}" -u "%~dp0medeia_host.py" %*' -f $PythonPath))
+
+$manifestPath = Join-Path $HostDir "$HostName.json"
+@{
+  name = $HostName
+  description = "Medeia-Macina native host (mpv + Medeia commands)"
+  path = $bat
+  type = "stdio"
+  allowed_origins = @("chrome-extension://$ExtensionId/")
+} | ConvertTo-Json | ForEach-Object { Write-NoBom $manifestPath $_ }
+
+foreach ($browser in @("Microsoft\Edge", "Google\Chrome")) {
+  $key = "HKCU:\Software\$browser\NativeMessagingHosts\$HostName"
+  New-Item -Path $key -Force | Out-Null
+  Set-ItemProperty -Path $key -Name "(default)" -Value $manifestPath
+  Write-Host "Registered $key -> $manifestPath"
+}
+Write-Host "Python: $PythonPath"
+Write-Host "Medeia: $MedeiaPath"
+Write-Host "Extension id: $ExtensionId"
+Write-Host "Done. Restart Edge/Chrome."

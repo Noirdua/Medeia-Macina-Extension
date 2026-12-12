@@ -1,0 +1,113 @@
+"""Host -> real Medeia mpv plugin (mpv_ipc) -> real headless mpv.
+
+Needs the Medeia-Macina and Medeia-Macina-Plugin checkouts (MEDEIA_MACINA_ROOT /
+MEDEIA_PLUGIN_ROOT, default ../Medeia-Macina and ../Medeia-Macina-Plugin) and mpv
+on PATH; skipped otherwise.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parents[1]
+BASE = Path(os.environ.get("MEDEIA_MACINA_ROOT", str(HERE.parent / "Medeia-Macina")))
+PLUGIN = Path(os.environ.get("MEDEIA_PLUGIN_ROOT", str(HERE.parent / "Medeia-Macina-Plugin")))
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("mpv") or not (BASE / "scripts" / "cli_entry.py").exists()
+    or not (PLUGIN / "mpv" / "mpv_ipc.py").exists(),
+    reason="needs mpv + Medeia base/plugin checkouts (POSIX)",
+)
+
+
+def frame(obj) -> bytes:
+    body = json.dumps(obj).encode()
+    return struct.pack("<I", len(body)) + body
+
+
+class HostProc:
+    def __init__(self, env):
+        self.p = subprocess.Popen([sys.executable, str(HERE / "host" / "medeia_host.py")], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        self.n = 0
+
+    def call(self, op, **kw):
+        self.n += 1
+        self.p.stdin.write(frame({"id": self.n, "op": op, **kw}))
+        self.p.stdin.flush()
+        (length,) = struct.unpack("<I", self.p.stdout.read(4))
+        reply = json.loads(self.p.stdout.read(length))
+        assert reply["id"] == self.n
+        return reply
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=10)
+
+
+@pytest.fixture()
+def env():
+    tmp = Path(tempfile.mkdtemp(prefix="mmext-"))
+    root = tmp / "base"
+    shutil.copytree(BASE, root, ignore=shutil.ignore_patterns(".git", "Log", "medios.db*", "logs*", "__pycache__",
+                                                               ".venv", "venv", "tests", "plugins"))
+    (root / "plugins").mkdir()
+    if (BASE / "plugins" / "__init__.py").exists():
+        shutil.copy2(BASE / "plugins" / "__init__.py", root / "plugins" / "__init__.py")
+    shutil.copytree(PLUGIN / "mpv", root / "plugins" / "mpv", ignore=shutil.ignore_patterns("__pycache__"))
+    sock = str(tmp / "mpv.sock")
+    mpv = subprocess.Popen(["mpv", "--idle=yes", "--no-config", "--vo=null", "--ao=null", "--input-ipc-server=" + sock],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(sock):
+            break
+        time.sleep(0.1)
+    e = {**os.environ, "MEDEIA_MPV_IPC": sock, "MEDEIA_MACINA_ROOT": str(root), "PYTHONPATH": ""}
+    yield e
+    mpv.terminate()
+    mpv.wait(timeout=10)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def wait_for(fn, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.2)
+    return fn()
+
+
+def test_play_control_status_against_real_mpv(env):
+    h = HostProc(env)
+    try:
+        ping = h.call("ping")
+        assert ping["ok"] and ping["mpv_running"] is True, ping
+        tone = "av://lavfi:sine=frequency=440:duration=60"
+        r = h.call("play", mode="replace", items=[{"url": tone, "title": "Tone A"}, {"url": tone, "title": "Tone B"}])
+        assert r["ok"] and r["loaded"] == 2, r
+        st = wait_for(lambda: (lambda s: s if s.get("media_title") == "Tone A" and s.get("duration") else None)(h.call("status")))
+        assert st and st["running"] and len(st["playlist"]) == 2, st
+        assert h.call("control", action="pause")["ok"]
+        assert wait_for(lambda: h.call("status")["pause"] is True)
+        assert h.call("control", action="volume", value=55)["ok"]
+        assert wait_for(lambda: h.call("status")["volume"] == 55)
+        assert h.call("control", action="seek", value=20, absolute=True)["ok"]
+        assert wait_for(lambda: (h.call("status")["time_pos"] or 0) >= 19)
+        assert h.call("control", action="next")["ok"]
+        assert wait_for(lambda: h.call("status")["media_title"] == "Tone B")
+        assert h.call("control", action="prev")["ok"]
+        assert wait_for(lambda: h.call("status")["media_title"] == "Tone A")
+    finally:
+        h.close()
