@@ -27,8 +27,9 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.2.0"
+HOST_VERSION = "0.3.0"
 LOG_NAME = "medeia-extension-host.log"
+MPV_LOG_NAME = "mpv-extension.log"
 LOG_MAX_BYTES = 1024 * 1024
 LOG_BACKUPS = 2  # 1 MB x 3 files
 MAX_MESSAGE = 1024 * 1024  # browser -> host limit is 4 GB, host -> browser 1 MB
@@ -176,6 +177,42 @@ def quote_arg(value: str) -> str:
 STATUS_PROPS = ("media-title", "path", "pause", "time-pos", "duration", "volume", "playlist-pos", "idle-active")
 
 
+_YTDLP_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_DIRECT_HOSTS = ("googlevideo.com", "googleusercontent.com", "ytimg.com")
+
+
+def is_ytdlp_url(url: str) -> bool:
+    """Mirror of the Medeia Lua check: YouTube page URLs go through Medeia's yt-dlp
+    resolver (mpv's own ytdl hook 403s googlevideo); everything else loads directly."""
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if any(host == h or host.endswith("." + h) for h in _DIRECT_HOSTS):
+        return False
+    return any(host == h or host.endswith("." + h) for h in _YTDLP_HOSTS)
+
+
+_ERROR_LINE = re.compile(r"(error|fail|403|404|unable|forbidden|not found|unsupported|sign in|bot)", re.I)
+
+
+def mpv_log_errors(path: Path, offset: int, limit: int = 6) -> List[str]:
+    """Error-looking lines mpv wrote to its log since `offset` (yt-dlp/ffmpeg failures)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, offset))
+            text = f.read().decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    lines = [redact(ln.strip()) for ln in text.splitlines() if _ERROR_LINE.search(ln) and "[statusline]" not in ln]
+    return lines[-limit:]
+
+
 class Host:
     def __init__(self, config: Optional[Dict[str, Any]] = None, mpv_factory: Optional[Callable[[], Any]] = None,
                  popen: Callable[..., Any] = subprocess.Popen) -> None:
@@ -191,6 +228,10 @@ class Host:
         self._client = None  # persistent mpv IPC connection used by the watcher
         self._rid = 1000
         self.debug = False
+        self._mpv_proc = None
+        self._mpv_mod = None
+        self._ph = None
+        self._pending: List[threading.Thread] = []
 
     # -- settings ----------------------------------------------------------
     def medeia_root(self, msg: Dict[str, Any]) -> Path:
@@ -251,7 +292,14 @@ class Host:
             except Exception:
                 pass
 
+    def mpv_log_path(self, msg: Dict[str, Any]) -> Path:
+        try:
+            return self.medeia_root(msg) / "Log" / MPV_LOG_NAME
+        except HostError:
+            return HERE / MPV_LOG_NAME
+
     def ensure_running(self, msg: Dict[str, Any]):
+        """Start mpv only here (an explicit play); never from status/watch/control."""
         mpv = self.mpv(msg)
         if mpv.is_running():
             return mpv
@@ -260,11 +308,45 @@ class Host:
             ok, reason = mod._check_mpv_availability()
             if not ok:
                 raise HostError("mpv unavailable: %s" % reason)
-        log.info("starting mpv")
-        mpv.start()
+        root = self.medeia_root(msg) if self._mpv_factory is None else None
+        extra: List[str] = []
+        mpv_log = self.mpv_log_path(msg)
+        try:
+            mpv_log.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        extra.append("--log-file=%s" % mpv_log)
+        extra.append("--msg-level=all=info,cplayer=v,ytdl_hook=v,ffmpeg=v,stream=v")
+        if root is not None:
+            # Same interpreter/CLI the Medeia Lua would find, so its helper never falls
+            # back to a bare `python` (Store alias / console window).
+            py = self.python_exe(msg).replace("\\", "/")
+            cli = str(root / "CLI.py").replace("\\", "/")
+            extra.append("--script-opts=medeia-python_path=%s,medeia-cli_path=%s" % (py, cli))
+        log.info("starting mpv (extra args: %s)", extra)
+        proc = mpv.start(extra_args=extra)
+        self._track_mpv(proc)
         if not mpv.wait_for_ipc(retries=50, delay_seconds=0.2):
-            raise HostError("mpv started but its IPC pipe did not come up")
+            raise HostError("mpv started but its IPC pipe did not come up (see %s)" % mpv_log)
         return mpv
+
+    def _track_mpv(self, proc: Any) -> None:
+        if proc is None or not hasattr(proc, "wait"):
+            log.info("mpv started (no process handle from this plugin version)")
+            return
+        self._mpv_proc = proc
+        log.info("mpv pid=%s argv=%s", getattr(proc, "pid", "?"), redact(" ".join(map(str, getattr(proc, "args", []) or []))))
+
+        def waiter() -> None:
+            try:
+                code = proc.wait()
+                log.info("mpv pid=%s exited with code %s", getattr(proc, "pid", "?"), code)
+                if self._mpv_proc is proc:
+                    self._mpv_proc = None
+            except Exception as exc:
+                log.warning("mpv wait failed: %s", exc)
+
+        threading.Thread(target=waiter, name="mpv-exit", daemon=True).start()
 
     def command(self, mpv: Any, *cmd: Any) -> Any:
         resp = mpv.send({"command": list(cmd)}, silent=True)
@@ -295,11 +377,17 @@ class Host:
             raise HostError("mode must be replace or append")
         mpv = self.ensure_running(msg)
         loaded = 0
+        resolving = 0
         for idx, item in enumerate(items):
             if isinstance(item, str):
                 item = {"url": item}
             url = str((item or {}).get("url") or "").strip()
             if not url:
+                continue
+            log.info("play %s mode=%s url=%s", "page" if is_ytdlp_url(url) else "direct", mode, redact(url))
+            if mode == "replace" and loaded == 0 and resolving == 0 and is_ytdlp_url(url):
+                self._resolve_async(msg, mpv, url)
+                resolving += 1
                 continue
             flag = "replace" if (mode == "replace" and loaded == 0) else "append-play"
             title = str(item.get("title") or "").strip()
@@ -311,15 +399,106 @@ class Host:
                 # older mpv: loadfile <url> <flags> <options>
                 self.command(mpv, "loadfile", url, flag, options)
             loaded += 1
-        if not loaded:
+        if not loaded and not resolving:
             raise HostError("no playable urls")
-        if mode == "replace":
+        if mode == "replace" and loaded:
             try:
                 self.command(mpv, "set_property", "pause", False)
             except HostError:
                 pass
         self._kick.set()
-        return {"loaded": loaded}
+        if loaded:
+            self._post_play_check(msg, "direct")
+        return {"loaded": loaded, "resolving": resolving}
+
+    # -- YouTube etc.: resolve with Medeia's yt-dlp plugin exactly like the Lua/helper does -----
+    def _helper_module(self, msg):
+        if self._ph is None:
+            mod = self._mpv_mod
+            root = self.medeia_root(msg)
+            self._import_medeia(root)
+            from PluginCore.registry import import_plugin_module  # type: ignore
+
+            self._ph = import_plugin_module("mpv.pipeline_helper")
+            if self._ph is None:
+                raise HostError("Medeia mpv plugin has no pipeline_helper (update the plugin)")
+        return self._ph
+
+    def _resolve_async(self, msg, mpv, url: str) -> None:
+        mark = None
+        mpv_log = self.mpv_log_path(msg)
+        try:
+            mark = mpv_log.stat().st_size
+        except Exception:
+            pass
+
+        def work() -> None:
+            t0 = time.time()
+            ok, error = False, ""
+            try:
+                ph = self._helper_module(msg)
+
+                def send(command, label=""):
+                    resp = mpv.send({"command": list(command)}, silent=True)
+                    good = bool(resp and resp.get("error") == "success")
+                    if not good:
+                        log.warning("mpv ipc %s failed: %s", label or command[0], (resp or {}).get("error", "no response"))
+                    return good
+
+                ph._HELPER_SEND = send
+                result = ph._run_op("ytdlp-resolve", {"url": url})
+                ok = bool(result.get("success"))
+                error = str(result.get("error") or "")
+                if result.get("stderr"):
+                    error = (error + " " + str(result["stderr"])).strip()
+            except Exception as exc:
+                error = "%s: %s" % (type(exc).__name__, exc)
+                log.error("ytdlp resolve crashed\n%s", traceback.format_exc())
+            took = time.time() - t0
+            log.info("ytdlp resolve %s in %.1fs: %s url=%s", "ok" if ok else "FAILED", took, error, redact(url))
+            self.emit({"event": "play-result", "ok": ok, "error": redact(error), "url": redact(url), "seconds": round(took, 1)})
+            if ok:
+                self._post_play_check(msg, "ytdlp", mark)
+            self._kick.set()
+
+        t = threading.Thread(target=work, name="ytdlp-resolve", daemon=True)
+        self._pending.append(t)
+        t.start()
+
+    def wait_pending(self, timeout: float = 120.0) -> None:
+        """A one-shot caller (context menu) closes the port right after the reply; finish loading first."""
+        end = time.time() + timeout
+        for t in list(self._pending):
+            t.join(max(0.0, end - time.time()))
+        self._pending = [t for t in self._pending if t.is_alive()]
+
+    def _post_play_check(self, msg, kind: str, mark: Optional[int] = None) -> None:
+        """Log what mpv is doing a few seconds after a play, and surface its own errors."""
+        mpv_log = self.mpv_log_path(msg)
+        if mark is None:
+            try:
+                mark = mpv_log.stat().st_size
+            except Exception:
+                mark = 0
+
+        def check() -> None:
+            for delay in (4.0, 8.0):
+                if self._stop.wait(delay if delay == 4.0 else 4.0):
+                    return
+                try:
+                    props = {p: self.mpv(msg).get_property(p, None) for p in ("idle-active", "core-idle", "path", "media-title", "time-pos")}
+                except Exception as exc:
+                    log.warning("post-play check (%s) failed: %s", kind, exc)
+                    return
+                errors = mpv_log_errors(mpv_log, mark)
+                log.info("post-play check (%s) +%.0fs: %s errors=%s", kind, delay, redact(json.dumps(props, default=str)), errors)
+                idle = props.get("idle-active") is True
+                if idle or errors:
+                    self.emit({"event": "play-warning", "ok": False, "kind": kind, "idle": idle, "errors": errors,
+                               "error": "mpv is idle after loading; see %s" % mpv_log if idle else "; ".join(errors)})
+                    return
+
+        threading.Thread(target=check, name="post-play", daemon=True).start()
 
     CONTROL = {
         "toggle": lambda h, m, msg: h.command(m, "cycle", "pause"),
@@ -450,10 +629,14 @@ class Host:
                 except Exception as exc:
                     failures += 1
                     delay = min(10.0, self._watch_interval * (2 ** min(failures, 4)))
-                    log.warning("watch poll failed (%d): %s", failures, exc)
+                    busy = "no response" in str(exc)  # mpv is busy (e.g. resolving a URL), not dead
+                    (log.debug if busy and failures > 1 else log.warning)("watch poll failed (%d)%s: %s", failures, " [busy]" if busy else "", exc)
                     if failures == 1:
                         last = None
-                        self.emit({"event": "status", "ok": True, "running": False, "error": str(exc)})
+                        if busy:
+                            self.emit({"event": "status", "ok": True, "running": True, "busy": True})
+                        else:
+                            self.emit({"event": "status", "ok": True, "running": False, "error": str(exc)})
             else:
                 delay = 30.0  # parked until op_watch kicks us; no polling
             self._kick.wait(delay)
@@ -530,6 +713,9 @@ class Host:
         path = self.log_file(msg)
         out["host_log_path"] = str(path)
         out["host_log"] = tail_file(path, max_bytes)
+        mp = self.mpv_log_path(msg)
+        out["mpv_log_path"] = str(mp)
+        out["mpv_log"] = tail_file(mp, max_bytes)
         try:
             root = self.medeia_root(msg)
             out["medeia_path"] = str(root)
@@ -540,6 +726,19 @@ class Host:
         except HostError as exc:
             out["medeia_error"] = str(exc)
         return out
+
+    def op_get_hydrus_instance(self, msg):
+        """Read url/key of a Hydrus instance from Medeia's own config (to prefill Settings)."""
+        name = str(msg.get("instance") or "rpi").strip().lower()
+        root = self.medeia_root(msg)
+        self._import_medeia(root)
+        from SYS.config import load_config  # type: ignore
+
+        inst = (((load_config() or {}).get("plugin") or {}).get("hydrusnetwork") or {})
+        for key, entry in inst.items():
+            if isinstance(entry, dict) and name in (str(key).lower(), str(entry.get("NAME") or "").lower()):
+                return {"instance": key, "url": str(entry.get("URL") or ""), "api_key": str(entry.get("API") or "")}
+        raise HostError("no Hydrus instance %r in Medeia config (have: %s)" % (name, ", ".join(map(str, inst)) or "none"))
 
     QUIET_OPS = {"status", "job", "watch", "unwatch"}
 
@@ -593,6 +792,7 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, host: Optional[Host] = None) -> int
             if host._stop.is_set():
                 return 0
     finally:
+        host.wait_pending()
         host.shutdown()
 
 

@@ -70,8 +70,19 @@ function renderStatus(st) {
 }
 
 function onHostEvent(m) {
+  if (m.event === 'play-result' || m.event === 'play-warning') logInfo('popup', `host event ${m.event}: ${JSON.stringify(m)}`)
+  if (m.event === 'play-result') {
+    $('job').textContent = m.ok ? `Loaded in mpv (resolved in ${m.seconds}s).` : ''
+    if (!m.ok) showError(`Could not play: ${m.error || 'unknown error'}\nSee Settings → Bug report (includes the mpv log).`)
+    return
+  }
+  if (m.event === 'play-warning') {
+    showError(`mpv did not start playing: ${m.error}`)
+    return
+  }
   if (m.event === 'status') {
     $('host-missing').hidden = true
+    if (m.busy) return void ($('job').textContent = 'mpv is busy (loading / resolving)…')
     renderStatus(m)
   }
 }
@@ -112,6 +123,7 @@ function item(f) {
 
 async function play(files, mode) {
   if (!files.length) return
+  if (!settings.hydrusKey) return showError('The Hydrus access key is empty. Set it in Settings (or "Fill from Medeia config").')
   handle(await callHost('play', { items: files.map(item), mode }))
 }
 
@@ -207,7 +219,9 @@ async function pollJob(pid, started = Date.now()) {
 $('play-page').onclick = async () => {
   const tab = await currentTab()
   if (!tab.url) return showError('No page URL')
-  handle(await callHost('play', { items: [{ url: tab.url, title: tab.title || '' }], mode: 'replace' }))
+  logInfo('popup', `play page: ${tab.url}`)
+  const r = await callHost('play', { items: [{ url: tab.url, title: tab.title || '' }], mode: 'replace' })
+  if (handle(r) && r.resolving) $('job').textContent = 'Resolving with yt-dlp… (mpv opens first, the video follows)'
 }
 $('send-page').onclick = async () => {
   const tab = await currentTab()

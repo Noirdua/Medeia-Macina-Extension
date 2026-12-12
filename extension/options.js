@@ -1,7 +1,7 @@
 import { callOnce, getSettings } from './lib/native.js'
 import { readRing, clearRing, logError, logInfo, setDebug } from './lib/log.js'
 import { buildReport } from './lib/report.js'
-import { HydrusClient, baseUrl } from './lib/hydrus.js'
+import { HydrusClient, baseUrl, loopbackWarning } from './lib/hydrus.js'
 
 const FIELDS = ['hydrusUrl', 'hydrusKey', 'hydrusInstance', 'medeiaPath', 'pythonPath']
 const $ = (id) => document.getElementById(id)
@@ -28,16 +28,36 @@ $('save').onclick = async () => {
   say(granted ? 'Saved.' : 'Saved, but site access to the Hydrus URL was not granted; search will fail.')
 }
 
+$('fill').onclick = async () => {
+  const r = await callOnce('get_hydrus_instance', { instance: $('hydrusInstance').value.trim() || 'rpi' }, 'options')
+  if (!r.ok) return say('Could not read the Medeia config: ' + r.error)
+  $('hydrusUrl').value = r.url
+  $('hydrusKey').value = r.api_key
+  say(`Filled from Medeia instance "${r.instance}" (${r.url}, key ${r.api_key ? 'set' : 'EMPTY'}). Press Save.`)
+}
+
 $('test').onclick = async () => {
   const s = await getSettings()
   const lines = []
+  lines.push(`Hydrus URL: ${s.hydrusUrl || '(empty)'}   key: ${s.hydrusKey ? `set (${s.hydrusKey.length} chars)` : 'EMPTY'}`)
+  const client = new HydrusClient(s, undefined, (l, m) => (l === 'error' ? logError('hydrus', m) : 0))
+  const warn = loopbackWarning(s.hydrusUrl)
   try {
-    await new HydrusClient(s, undefined, (l, m) => (l === 'error' ? logError('hydrus', m) : 0)).verify()
-    lines.push('Hydrus: OK')
+    await client.verify()
+    lines.push('Hydrus API: OK')
+    try {
+      const f = await client.checkFileFetch()
+      lines.push('Hydrus file fetch (what mpv does): OK' + (f.note ? ` (${f.note})` : ''))
+    } catch (e) {
+      lines.push('Hydrus file fetch: ' + e.message)
+      logError('options', 'Hydrus file fetch test failed: ' + e.message)
+    }
   } catch (e) {
     lines.push('Hydrus: ' + e.message)
     logError('options', 'Hydrus test failed: ' + e.message)
+    if (warn) lines.push('Warning: ' + warn)
   }
+  if (!s.hydrusKey) lines.push('Warning: the Hydrus access key is EMPTY - playing Hydrus files will fail. (YouTube / "Play this page" does not use Hydrus.)')
   const ping = await callOnce('ping', {}, 'options')
   if (ping.ok) {
     lines.push(`Native host: OK (v${ping.version}, python ${ping.python})\nHost log: ${ping.log}`)
