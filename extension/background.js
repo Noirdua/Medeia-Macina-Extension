@@ -71,6 +71,31 @@ chrome.runtime.onStartup.addListener(() => {
   maybeRefresh('startup').catch(() => {})
 })
 
+// API Media Player (and other allowed pages) ask the extension to play a URL.
+// The host decides whether yt-dlp is needed; Hydrus file URLs load directly.
+chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
+  const type = msg && msg.type
+  if (type !== 'play' && type !== 'queue') return false
+  const url = String((msg && msg.url) || '').trim()
+  if (!/^https?:/i.test(url)) {
+    sendResponse({ ok: false, error: 'url must be http(s)' })
+    return false
+  }
+  playRequested(url, String((msg && msg.title) || ''), type)
+    .then((reply) => sendResponse(reply || { ok: false, error: 'no reply' }))
+    .catch((e) => sendResponse({ ok: false, error: String(e) }))
+  return true
+})
+
+async function playRequested(url, title, action) {
+  const s = await getSettings()
+  setDebug(s.debug)
+  const req = { items: [{ url, title }], mode: action === 'queue' ? 'append' : (s.defaultMode === 'append' ? 'append' : 'replace') }
+  if (s.rememberVolume && typeof s.volume === 'number') req.volume = s.volume
+  await logInfo('background', `external ${action}`, { url: url.slice(0, 200), mode: req.mode })
+  return callOnce('play', req)
+}
+
 // The Settings page asks for a refresh through a message so the menus are rebuilt with the new list.
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === 'refresh-domains') {
