@@ -1135,7 +1135,35 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, host: Optional[Host] = None) -> int
         host.shutdown()
 
 
+def open_requested_url(raw: str) -> int:
+    """Play a URL handed to the medeia-macina:// protocol by the web player."""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    cfg = load_config()
+    setup_logging(None, debug=bool(cfg.get("debug")))
+    text = unquote(str(raw or "").strip().strip('"'))
+    parsed = urlparse(text)
+    query = parse_qs(parsed.query)
+    url = str((query.get("url") or [""])[0]).strip()
+    title = str((query.get("title") or [""])[0]).strip()
+    action = str((query.get("action") or ["play"])[0]).strip() or "play"
+    if not url.lower().startswith(("http://", "https://")):
+        log.error("protocol play rejected: %s", text[:300])
+        return 2
+    try:
+        Host(cfg).op_play({
+            "items": [{"url": url, "title": title}],
+            "mode": "append" if action == "queue" else "replace",
+        })
+    except Exception:
+        log.error("protocol play failed\n%s", traceback.format_exc())
+        return 1
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--open":
+        return open_requested_url(sys.argv[2])
     # stdout carries the protocol: keep any stray prints off it.
     real_out = sys.stdout.buffer
     sys.stdout = sys.stderr

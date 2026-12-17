@@ -45,6 +45,18 @@ $manifestPath = Join-Path $HostDir "$HostName.json"
   allowed_origins = @("chrome-extension://$ExtensionId/")
 } | ConvertTo-Json | ForEach-Object { Write-NoBom $manifestPath $_ }
 
+# Lets a remote API Media Player page open mpv on this machine.
+$Protocol = "medeia-macina"
+$ProtocolKey = "HKCU:\Software\Classes\$Protocol"
+New-Item -Path $ProtocolKey -Force | Out-Null
+Set-ItemProperty -Path $ProtocolKey -Name "(default)" -Value "URL:Medeia-Macina Protocol"
+Set-ItemProperty -Path $ProtocolKey -Name "URL Protocol" -Value ""
+$CommandKey = Join-Path $ProtocolKey "shell\open\command"
+New-Item -Path $CommandKey -Force | Out-Null
+$HostPy = Join-Path $HostDir "medeia_host.py"
+Set-ItemProperty -Path $CommandKey -Name "(default)" -Value ("`"{0}`" -u `"{1}`" --open `"%1`"" -f $PythonPath, $HostPy)
+Write-Host "Registered $ProtocolKey"
+
 foreach ($browser in @("Microsoft\Edge", "Google\Chrome")) {
   $key = "HKCU:\Software\$browser\NativeMessagingHosts\$HostName"
   New-Item -Path $key -Force | Out-Null
