@@ -54,7 +54,9 @@ Set-ItemProperty -Path $ProtocolKey -Name "URL Protocol" -Value ""
 $CommandKey = Join-Path $ProtocolKey "shell\open\command"
 New-Item -Path $CommandKey -Force | Out-Null
 $HostPy = Join-Path $HostDir "medeia_host.py"
-Set-ItemProperty -Path $CommandKey -Name "(default)" -Value ("`"{0}`" -u `"{1}`" --open `"%1`"" -f $PythonPath, $HostPy)
+$PythonW = Join-Path (Split-Path -Parent $PythonPath) "pythonw.exe"
+if (-not (Test-Path $PythonW)) { $PythonW = $PythonPath }
+Set-ItemProperty -Path $CommandKey -Name "(default)" -Value ("`"{0}`" -u `"{1}`" --open `"%1`"" -f $PythonW, $HostPy)
 Write-Host "Registered $ProtocolKey"
 
 foreach ($browser in @("Microsoft\Edge", "Google\Chrome")) {

@@ -1135,20 +1135,42 @@ def serve(stdin: BinaryIO, stdout: BinaryIO, host: Optional[Host] = None) -> int
         host.shutdown()
 
 
-def open_requested_url(raw: str) -> int:
-    """Play a URL handed to the medeia-macina:// protocol by the web player."""
-    from urllib.parse import parse_qs, unquote, urlparse
+def _protocol_payload(raw: str) -> Dict[str, Any]:
+    import base64
+    from urllib.parse import unquote, urlparse
 
-    cfg = load_config()
-    setup_logging(None, debug=bool(cfg.get("debug")))
     text = unquote(str(raw or "").strip().strip('"'))
     parsed = urlparse(text)
-    query = parse_qs(parsed.query)
-    url = str((query.get("url") or [""])[0]).strip()
-    title = str((query.get("title") or [""])[0]).strip()
-    action = str((query.get("action") or ["play"])[0]).strip() or "play"
+    parts = [part for part in (parsed.path or "").split("/") if part and part.lower() != "play"]
+    if parsed.netloc and parsed.netloc.lower() != "play":
+        parts.insert(0, parsed.netloc)
+    token = parts[-1] if parts else ""
+    pad = "=" * ((4 - len(token) % 4) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode((token + pad).encode("ascii")))
+    except Exception as exc:
+        raise HostError("bad protocol payload: %s" % exc) from exc
+    if not isinstance(payload, dict):
+        raise HostError("protocol payload must be an object")
+    return payload
+
+
+def open_requested_url(raw: str) -> int:
+    """Play a URL handed to the medeia-macina:// protocol by the web player."""
+    cfg = load_config()
+    root = Path(str(cfg.get("medeia_path") or "")).expanduser() if cfg.get("medeia_path") else None
+    setup_logging(root if root and root.exists() else None, debug=True)
+    log.info("protocol open argv=%s", redact(str(raw or "")[:500]))
+    try:
+        payload = _protocol_payload(raw)
+    except Exception:
+        log.error("protocol payload failed\n%s", traceback.format_exc())
+        return 2
+    url = str(payload.get("url") or "").strip()
+    title = str(payload.get("title") or "").strip()
+    action = str(payload.get("type") or payload.get("action") or "play").strip() or "play"
     if not url.lower().startswith(("http://", "https://")):
-        log.error("protocol play rejected: %s", text[:300])
+        log.error("protocol play rejected url=%s", redact(url[:300]))
         return 2
     try:
         Host(cfg).op_play({
