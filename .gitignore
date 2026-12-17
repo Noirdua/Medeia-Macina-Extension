@@ -7,3 +7,4 @@ __pycache__/
 *.pem
 host/*.log
 host/*.log.*
+downloads/

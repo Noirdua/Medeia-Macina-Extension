@@ -42,6 +42,7 @@ LOG_BACKUPS = 2  # 1 MB x 3 files
 MAX_MESSAGE = 1024 * 1024  # browser -> host limit is 4 GB, host -> browser 1 MB
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "host_config.json"
+DOWNLOADS_DIR = HERE.parent / "downloads" / "files"
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +397,7 @@ class Host:
                 self.recover_stuck(mpv, "no IPC reply for %.0fs: %s" % (UNRESPONSIVE_GRACE, st.get("detail", "")))
                 st = {"state": "absent"}
         if st.get("state") == "ok":
+            self.point_downloads(mpv)
             return mpv
         # absent: a leftover mpv process may still own the pipe name (window closed, process alive)
         if getattr(mpv, "probe", None) is not None:
@@ -415,6 +417,8 @@ class Host:
         except Exception:
             pass
         extra.append("--log-file=%s" % mpv_log)
+        downloads = self.downloads_dir()
+        extra.append("--screenshot-directory=%s" % downloads)
         extra.append("--msg-level=all=info,cplayer=v,ytdl_hook=v,ffmpeg=v,stream=v")
         extra.append("--network-timeout=%d" % MPV_NETWORK_TIMEOUT)
         if root is not None:
@@ -425,7 +429,7 @@ class Host:
             extra.append("--script-opts=medeia-python_path=%s,medeia-cli_path=%s" % (py, cli))
         log.info("starting mpv (extra args: %s)", extra)
         t1 = time.time()
-        proc = mpv.start(extra_args=extra)
+        proc = mpv.start(extra_args=extra, cwd=str(downloads))
         self._track_mpv(proc)
         info = getattr(mpv, "last_start", None)
         if info:
@@ -447,6 +451,7 @@ class Host:
         elif not mpv.wait_for_ipc(retries=50, delay_seconds=0.2):
             raise HostError("mpv started but its IPC pipe did not come up within 10s (see %s)" % mpv_log)
         log.info("mpv IPC up %.1fs after start (ensure_running total %.1fs)", time.time() - t1, time.time() - t0)
+        self.point_downloads(mpv)
         return mpv
 
     def _track_mpv(self, proc: Any) -> None:
@@ -954,6 +959,32 @@ class Host:
         if t is not None and t.is_alive():
             t.join(timeout=3)
         self._drop_client()
+
+    def downloads_dir(self) -> Path:
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        return DOWNLOADS_DIR
+
+    def point_downloads(self, mpv: Any) -> str:
+        path = str(self.downloads_dir())
+        try:
+            self.command(mpv, "set_property", "screenshot-directory", path)
+            self.command(mpv, "set_property", "user-data/medeia-downloads", path)
+        except Exception as exc:
+            log.warning("could not point mpv downloads at %s: %s", path, exc)
+        return path
+
+    def op_clear_downloads(self, msg):
+        folder = self.downloads_dir()
+        removed = 0
+        for child in folder.iterdir():
+            if not child.is_file():
+                continue
+            try:
+                child.unlink()
+                removed += 1
+            except Exception as exc:
+                log.warning("could not remove %s: %s", child, exc)
+        return {"path": str(folder), "removed": removed}
 
     def op_pipeline(self, msg):
         command = str(msg.get("command") or "").strip()

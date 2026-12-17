@@ -148,3 +148,9 @@ $('clear-log').onclick = async () => {
   logInfo('options', 'log cleared')
   rsay('Extension log cleared.')
 }
+
+$('clear-downloads').onclick = async () => {
+  rsay('Clearing download files…')
+  const r = await callOnce('clear_downloads', {}, 'options')
+  rsay(r.ok ? `Removed ${r.removed} file(s) from ${r.path}` : ('Clear failed: ' + r.error))
+}
