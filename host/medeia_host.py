@@ -12,6 +12,7 @@ base CLI's one-shot ``pipeline`` entry for Medeia commands (``file -add``...).
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import logging.handlers
@@ -23,11 +24,12 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 
 HOST_NAME = "com.medeia.macina"
-HOST_VERSION = "0.4.0"
+HOST_VERSION = "0.4.1"
 # Timeouts (seconds). Everything that can hang has a short deadline and a clear error.
 PROBE_TIMEOUT = 2.0        # one IPC round trip to decide ok / absent / unresponsive
 UNRESPONSIVE_GRACE = 3.0   # how long an unresponsive mpv may stay busy before play recovers it
@@ -235,6 +237,14 @@ def _ytdlp_version() -> str:
         return "unavailable (%s)" % type(exc).__name__
 
 
+def _looks_like_core(path: Optional[Path]) -> bool:
+    """True for a Medeia-Macina-API checkout (or the old single-repo layout)."""
+    try:
+        return path is not None and (path / "SYS").is_dir() and (path / "PluginCore").is_dir()
+    except Exception:
+        return False
+
+
 class Host:
     def __init__(self, config: Optional[Dict[str, Any]] = None, mpv_factory: Optional[Callable[[], Any]] = None,
                  popen: Callable[..., Any] = subprocess.Popen) -> None:
@@ -255,6 +265,7 @@ class Host:
         self._ph = None
         self._pending: List[threading.Thread] = []
         self._play_gen = 0  # newest play request; older resolves must not load over it
+        self._jobs: Dict[int, Dict[str, Any]] = {}  # launcher pid -> one-shot job metadata
 
     # -- settings ----------------------------------------------------------
     def medeia_root(self, msg: Dict[str, Any]) -> Path:
@@ -269,10 +280,138 @@ class Host:
     def python_exe(self, msg: Dict[str, Any]) -> str:
         return str(msg.get("python_path") or self.config.get("python_path") or sys.executable)
 
-    def _import_medeia(self, root: Path) -> None:
+    def core_root(self, msg: Dict[str, Any], root: Optional[Path] = None) -> Path:
+        """Medeia-Macina-API checkout (SYS/, PluginCore/, plugins/, runtime DB).
+
+        The CLI frontend lives in its own repo now; ``medeia_path`` points there and
+        the API/core checkout is auto-detected unless Settings/config set ``api_path``.
+        """
+        msg = msg or {}
+        root = root or self.medeia_root(msg)
+        explicit = str(msg.get("api_path") or self.config.get("api_path") or os.environ.get("MEDEIA_API_ROOT") or "").strip()
+        if explicit:
+            candidate = Path(explicit).expanduser()
+            if not _looks_like_core(candidate):
+                raise HostError("Not a Medeia-Macina-API checkout: %s (SYS/ and PluginCore/ missing)" % candidate)
+            return candidate.resolve()
+        candidates: List[Path] = [root]
+        for name in ("Medeia-Macina-API", "Medios-Macina"):
+            candidates.append(root.parent / name)
+        for env_name in ("MEDEIA_ROOT", "MM_ROOT"):
+            raw_env = str(os.environ.get(env_name) or "").strip()
+            if raw_env:
+                candidates.append(Path(raw_env).expanduser())
+        for module_name in ("SYS", "medeia_api"):
+            try:
+                spec = importlib.util.find_spec(module_name)
+            except Exception:
+                spec = None
+            if spec is None:
+                continue
+            locations = list(getattr(spec, "submodule_search_locations", []) or [])
+            if locations:
+                try:
+                    candidates.append(Path(locations[0]).resolve().parent)
+                except Exception:
+                    pass
+            elif getattr(spec, "origin", None):
+                try:
+                    candidates.append(Path(spec.origin).resolve().parent.parent)
+                except Exception:
+                    pass
+        for entry in sys.path:
+            if entry:
+                candidates.append(Path(entry))
+        for candidate in candidates:
+            try:
+                resolved = candidate.expanduser().resolve()
+            except Exception:
+                continue
+            if _looks_like_core(resolved):
+                return resolved
+        return root
+
+    @staticmethod
+    def _descendant_pids(pid: int) -> List[int]:
+        """Child processes of ``pid`` (Windows venv python.exe redirects to a new PID)."""
+        if os.name != "nt" or not pid:
+            return []
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+                    ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                    ("szExeFile", wt.WCHAR * 260),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+            kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+            kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+            kernel32.Process32FirstW.restype = wt.BOOL
+            kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+            kernel32.Process32NextW.restype = wt.BOOL
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            snap = kernel32.CreateToolhelp32Snapshot(2, 0)
+            if not snap or snap == ctypes.c_void_p(-1).value:
+                return []
+            try:
+                children: Dict[int, List[int]] = {}
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+                while ok:
+                    children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                    ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+            finally:
+                kernel32.CloseHandle(snap)
+            out: List[int] = []
+            queue = list(children.get(int(pid), []))
+            while queue:
+                child = queue.pop(0)
+                if child not in out:
+                    out.append(child)
+                    queue.extend(children.get(child, []))
+            return out
+        except Exception:
+            return []
+
+    def _log_roots(self, msg: Dict[str, Any]) -> List[Path]:
+        root = self.medeia_root(msg)
+        core = self.core_root(msg, root)
+        return [root, core] if core != root else [root]
+
+    @staticmethod
+    def _newest_file(paths: List[Path]) -> Optional[Path]:
+        best: Optional[Path] = None
+        best_mtime = -1.0
+        for path in paths:
+            try:
+                mtime = path.stat().st_mtime
+            except Exception:
+                continue
+            if mtime >= best_mtime:
+                best, best_mtime = path, mtime
+        return best
+
+    def _import_medeia(self, root: Path, msg: Optional[Dict[str, Any]] = None) -> Path:
+        core = self.core_root(msg or {}, root)
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
-        os.environ.setdefault("MM_ROOT", str(root))
+        if core != root:
+            core_text = str(core)
+            if core_text not in sys.path:
+                sys.path.insert(1 if sys.path and sys.path[0] == str(root) else 0, core_text)
+        # SYS.database/config resolve runtime data (medios.db, logs) from MM_ROOT.
+        # The CLI process must use the API checkout, not its own (config-less) repo.
+        for key in ("MM_ROOT", "MEDEIA_ROOT"):
+            os.environ[key] = str(core)
+        return core
 
     def mpv(self, msg: Dict[str, Any]):
         if self._mpv is not None:
@@ -281,7 +420,7 @@ class Host:
             self._mpv = self._mpv_factory()
             return self._mpv
         root = self.medeia_root(msg)
-        self._import_medeia(root)
+        core = self._import_medeia(root, msg)
         t0 = time.time()
         try:
             from PluginCore.registry import import_plugin_module  # type: ignore
@@ -289,14 +428,14 @@ class Host:
             raise HostError("Cannot import Medeia from %s: %s" % (root, exc))
         mod = import_plugin_module("mpv.mpv_ipc")
         if mod is None:
-            raise HostError("Medeia mpv plugin not installed (expected %s)" % (root / "plugins" / "mpv"))
+            raise HostError("Medeia mpv plugin not installed (expected %s)" % (core / "plugins" / "mpv"))
         try:
             # check_mpv=False: don't run `mpv --version` on every host start.
             self._mpv = mod.MPV(check_mpv=False)
         except Exception as exc:
             raise HostError("mpv unavailable: %s" % exc)
         self._mpv_mod = mod
-        log.info("imported Medeia mpv plugin from %s in %.2fs", root, time.time() - t0)
+        log.info("imported Medeia mpv plugin from %s (core %s) in %.2fs", root, core, time.time() - t0)
         return self._mpv
 
     def reachable(self, mpv: Any) -> bool:
@@ -482,7 +621,12 @@ class Host:
     def op_ping(self, msg):
         info = {"version": HOST_VERSION, "python": sys.executable, "log": str(self.log_file(msg))}
         try:
-            info["medeia_path"] = str(self.medeia_root(msg))
+            cli_root = self.medeia_root(msg)
+            info["medeia_path"] = str(cli_root)
+            try:
+                info["api_path"] = str(self.core_root(msg, cli_root))
+            except HostError as exc:
+                info["api_error"] = str(exc)
         except HostError as exc:
             info["medeia_error"] = str(exc)
         try:
@@ -585,7 +729,7 @@ class Host:
             raw = provider()
         else:
             root = self.medeia_root(msg)
-            self._import_medeia(root)
+            self._import_medeia(root, msg)
             t0 = time.time()
             try:
                 from PluginCore.registry import get_plugin_class  # type: ignore
@@ -605,7 +749,7 @@ class Host:
         if self._ph is None:
             mod = self._mpv_mod
             root = self.medeia_root(msg)
-            self._import_medeia(root)
+            self._import_medeia(root, msg)
             from PluginCore.registry import import_plugin_module  # type: ignore
 
             self._ph = import_plugin_module("mpv.pipeline_helper")
@@ -991,31 +1135,100 @@ class Host:
         if not command:
             raise HostError("pipeline needs a command")
         root = self.medeia_root(msg)
+        core = self.core_root(msg, root)
         metadata = {"kind": str(msg.get("kind") or "browser-extension")}
         notify = msg.get("notify")
         if isinstance(notify, dict):
             metadata["mpv_notify"] = notify
         args = [self.python_exe(msg), str(root / "scripts" / "cli_entry.py"), "pipeline", "--pipeline", command,
                 "--metadata-json", json.dumps(metadata)]
+        env = os.environ.copy()
+        env["MM_ROOT"] = str(core)
+        env["MEDEIA_ROOT"] = str(core)
+        python_paths = [str(root), str(core)]
+        if env.get("PYTHONPATH"):
+            python_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_paths))
+        job_token = uuid.uuid4().hex[:12]
+        env["MM_ONE_SHOT_JOB_TOKEN"] = job_token
         kwargs: Dict[str, Any] = {"cwd": str(root), "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                                  "stderr": subprocess.DEVNULL}
+                                  "stderr": subprocess.DEVNULL, "env": env}
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        started = time.time()
         proc = self._popen(args, **kwargs)
-        log.info("started one-shot pid=%s: %s", proc.pid, command)
-        return {"pid": proc.pid, "log_glob": "Log/medeia-oneshot-*-%d.log" % proc.pid}
+        self._jobs[int(proc.pid)] = {
+            "started": started,
+            "token": job_token,
+            "child_pids": [],
+            "status_file": "",
+        }
+        log.info("started one-shot pid=%s token=%s (core %s): %s", proc.pid, job_token, core, command)
+        return {"pid": proc.pid, "job_token": job_token, "log_glob": "Log/medeia-oneshot-*-%d.log" % proc.pid}
+
+    @staticmethod
+    def _token_matches(roots: List[Path], token: str) -> List[Path]:
+        if not token:
+            return []
+        matches: List[Path] = []
+        for root in roots:
+            matches.extend((root / "Log").glob("medeia-oneshot-*-%s.status.json" % token))
+        return matches
+
+    @staticmethod
+    def _status_matches(roots: List[Path], pid: int) -> List[Path]:
+        matches: List[Path] = []
+        for root in roots:
+            matches.extend((root / "Log").glob("medeia-oneshot-*-%d.status.json" % pid))
+        return matches
 
     def op_job(self, msg):
-        root = self.medeia_root(msg)
         pid = int(msg.get("pid") or 0)
-        matches = sorted((root / "Log").glob("medeia-oneshot-*-%d.status.json" % pid))
+        roots = self._log_roots(msg)
+        job = self._jobs.get(pid)
+        claimed = {
+            str(other.get("status_file"))
+            for other_pid, other in self._jobs.items()
+            if other_pid != pid and other.get("status_file")
+        }
+        matches: List[Path] = []
+        if job is not None and job.get("token"):
+            matches = [p for p in self._token_matches(roots, str(job.get("token"))) if str(p) not in claimed]
         if not matches:
+            matches = [p for p in self._status_matches(roots, pid) if str(p) not in claimed]
+        if not matches and job is not None:
+            children = list(job.get("child_pids") or [])
+            if not children:
+                children = self._descendant_pids(pid)
+                job["child_pids"] = children
+            for child in children:
+                matches.extend(p for p in self._status_matches(roots, child) if str(p) not in claimed)
+        if not matches and job is not None:
+            # Windows venv python.exe can finish its child between polls; match by launch time.
+            started = float(job.get("started") or 0.0)
+            candidates: List[Path] = []
+            for root in roots:
+                for path in (root / "Log").glob("medeia-oneshot-*.status.json"):
+                    if str(path) in claimed:
+                        continue
+                    try:
+                        if path.stat().st_mtime >= started - 2.0:
+                            candidates.append(path)
+                    except Exception:
+                        pass
+            if candidates:
+                candidates.sort(key=lambda p: p.stat().st_mtime)
+                matches = [candidates[0]]
+        newest = self._newest_file(matches)
+        if newest is None:
             return {"state": "starting"}
+        if job is not None:
+            job["status_file"] = str(newest)
         try:
-            status = json.loads(matches[-1].read_text(encoding="utf-8"))
+            status = json.loads(newest.read_text(encoding="utf-8"))
         except Exception:
             return {"state": "running"}
-        status["log"] = "Log/" + matches[-1].with_suffix("").with_suffix(".log").name
+        status["log"] = "Log/" + newest.with_suffix("").with_suffix(".log").name
         return status
 
     def op_send_to_hydrus(self, msg):
@@ -1053,15 +1266,23 @@ class Host:
         try:
             root = self.medeia_root(msg)
             out["medeia_path"] = str(root)
-            # mpv-side logs: the helper's [watch]/[ytdlp-resolve] timings and the Lua log
+            core = self.core_root(msg, root)
+            out["api_path"] = str(core)
+            roots = [root, core] if core != root else [root]
+            # mpv-side logs: the helper logs in the API checkout, Lua may log next to the CLI.
             for key, name in (("helper_log", "medeia-mpv-helper.log"), ("lua_log", "medeia-mpv-lua.log")):
-                p = root / "Log" / name
-                out[key + "_path"] = str(p)
-                out[key] = tail_file(p, max_bytes // 2)
-            logs = sorted((root / "Log").glob("medeia-oneshot-*.log"), key=lambda p: p.stat().st_mtime)
-            if logs:
-                out["oneshot_log_path"] = str(logs[-1])
-                out["oneshot_log"] = tail_file(logs[-1], max_bytes)
+                candidates = [r / "Log" / name for r in roots]
+                found = self._newest_file(candidates)
+                target = found or candidates[0]
+                out[key + "_path"] = str(target)
+                out[key] = tail_file(target, max_bytes // 2)
+            logs: List[Path] = []
+            for r in roots:
+                logs.extend((r / "Log").glob("medeia-oneshot-*.log"))
+            newest = self._newest_file(logs)
+            if newest is not None:
+                out["oneshot_log_path"] = str(newest)
+                out["oneshot_log"] = tail_file(newest, max_bytes)
         except HostError as exc:
             out["medeia_error"] = str(exc)
         return out
@@ -1070,7 +1291,7 @@ class Host:
         """Read url/key of a Hydrus instance from Medeia's own config (to prefill Settings)."""
         name = str(msg.get("instance") or "rpi").strip().lower()
         root = self.medeia_root(msg)
-        self._import_medeia(root)
+        self._import_medeia(root, msg)
         from SYS.config import load_config  # type: ignore
 
         inst = (((load_config() or {}).get("plugin") or {}).get("hydrusnetwork") or {})

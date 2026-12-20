@@ -15,7 +15,7 @@ export async function getSettings() {
 }
 
 export function isHostMissing(message) {
-  return /native messaging host not found|specified native messaging host|not allowed to access|host has exited|forbidden/i.test(String(message || ''))
+  return /native messaging host not found|specified native messaging host|communicating with the native messaging host|native host has exited|not allowed to access|host has exited|forbidden/i.test(String(message || ''))
 }
 
 // Exponential backoff schedule for reconnecting after an unexpected disconnect.
@@ -87,7 +87,7 @@ export class Bridge {
     if (!(await this.connect())) return { ok: false, error: 'cannot connect to native host', hostMissing: true }
     const s = this.settings
     const id = ++this.seq
-    const msg = { id, op, medeia_path: s.medeiaPath || undefined, python_path: s.pythonPath || undefined, ...payload }
+    const msg = { id, op, medeia_path: s.medeiaPath || undefined, api_path: s.apiPath || undefined, python_path: s.pythonPath || undefined, ...payload }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)

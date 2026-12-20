@@ -197,6 +197,7 @@ def test_send_to_hydrus_runs_oneshot_pipeline(tmp_path):
     meta = json.loads(args[6])
     assert meta["kind"] == "browser-send-to-hydrus" and meta["mpv_notify"] == {"success_text": "ok"}
     assert kw["cwd"] == str(root) and kw["stdin"] == subprocess.DEVNULL
+    assert r["job_token"] and kw["env"]["MM_ONE_SHOT_JOB_TOKEN"] == r["job_token"]
     assert not host.handle({"op": "send_to_hydrus", "url": "file:///etc/passwd"})["ok"]
 
 
@@ -449,7 +450,7 @@ def test_get_hydrus_instance_from_medeia_config(tmp_path, monkeypatch):
     import types
 
     host, _, _ = make_host(tmp_path)
-    host._import_medeia = lambda root: None
+    host._import_medeia = lambda root, msg=None: None
     cfg = {"plugin": {"hydrusnetwork": {"rpi": {"NAME": "rpi", "URL": "http://100.1.1.1:45899", "API": "KEYVALUE"}}}}
     mod = types.ModuleType("SYS.config")
     mod.load_config = lambda: cfg
@@ -741,3 +742,82 @@ def test_queue_onto_a_just_started_mpv_with_no_path_yet_plays(tmp_path):
     out = host.handle({"id": 1, "op": "play", "mode": "append", "items": [{"url": "http://h/a.mp3"}]})
     assert out["queued"] is False
     assert [c[2] for c in mpv.sent if c[0] == "loadfile"] == ["replace"]
+
+
+# ---- v0.4.1: split CLI/API checkouts ---------------------------------------------------------
+
+def split_layout(tmp_path):
+    cli = tmp_path / "Medeia-Macina-CLI"
+    api = tmp_path / "Medeia-Macina-API"
+    (cli / "scripts").mkdir(parents=True)
+    (cli / "scripts" / "cli_entry.py").write_text("")
+    (api / "SYS").mkdir(parents=True)
+    (api / "PluginCore").mkdir(parents=True)
+    return cli, api
+
+
+def test_split_layout_autodetects_sibling_api_core(tmp_path):
+    cli, api = split_layout(tmp_path)
+    host = mh.Host(config={"medeia_path": str(cli)})
+    assert host.core_root({}, cli).resolve() == api.resolve()
+    assert host.core_root({"api_path": str(api)}, cli).resolve() == api.resolve()
+    bad = tmp_path / "not-api"
+    bad.mkdir()
+    with pytest.raises(mh.HostError):
+        host.core_root({"api_path": str(bad)}, cli)
+
+
+def test_one_shot_receives_api_core_as_mm_root(tmp_path):
+    cli, api = split_layout(tmp_path)
+    calls = []
+
+    def popen(args, **kw):
+        calls.append((args, kw))
+        return FakeProc()
+
+    host = mh.Host(config={"medeia_path": str(cli), "api_path": str(api), "python_path": "py"}, popen=popen)
+    r = host.handle({"id": 1, "op": "send_to_hydrus", "url": "https://example.com/x", "instance": "rpi"})
+    assert r["ok"]
+    kw = calls[0][1]
+    assert kw["env"]["MM_ROOT"] == str(api.resolve())
+    assert kw["env"]["MEDEIA_ROOT"] == str(api.resolve())
+    assert str(cli) in kw["env"]["PYTHONPATH"] and str(api) in kw["env"]["PYTHONPATH"]
+
+
+def test_get_logs_reads_helper_log_from_api_checkout(tmp_path):
+    cli, api = split_layout(tmp_path)
+    (api / "Log").mkdir()
+    (cli / "Log").mkdir()
+    (api / "Log" / "medeia-mpv-helper.log").write_text("[ytdlp-resolve] helper-core\n")
+    (cli / "Log" / "medeia-mpv-lua.log").write_text("lua-cli\n")
+    host = mh.Host(config={"medeia_path": str(cli), "api_path": str(api)}, mpv_factory=FakeMpv)
+    out = host.handle({"id": 1, "op": "get_logs"})
+    assert out["api_path"] == str(api.resolve())
+    assert "helper-core" in out["helper_log"] and out["helper_log_path"].startswith(str(api.resolve()))
+    assert "lua-cli" in out["lua_log"]
+    ping = host.handle({"id": 2, "op": "ping"})
+    assert ping["ok"] and ping["api_path"] == str(api.resolve())
+
+
+def test_job_status_finds_redirector_child_status(tmp_path):
+    cli, api = split_layout(tmp_path)
+    (cli / "Log").mkdir()
+    (cli / "Log" / "medeia-oneshot-20261219-1-900.status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 0, "pid": 900}))
+    host = mh.Host(config={"medeia_path": str(cli), "api_path": str(api)})
+    host._jobs[500] = {"started": 0.0, "child_pids": [900], "status_file": ""}
+    out = host.handle({"id": 1, "op": "job", "pid": 500})
+    assert out["state"] == "completed" and out["log"] == "Log/medeia-oneshot-20261219-1-900.log"
+
+
+def test_job_status_prefers_unique_job_token(tmp_path):
+    cli, api = split_layout(tmp_path)
+    (cli / "Log").mkdir()
+    (cli / "Log" / "medeia-oneshot-20261219-1-901.status.json").write_text(
+        json.dumps({"state": "failed", "exit_code": 1}))
+    (cli / "Log" / "medeia-oneshot-20261219-1-902-tok42.status.json").write_text(
+        json.dumps({"state": "completed", "exit_code": 0}))
+    host = mh.Host(config={"medeia_path": str(cli), "api_path": str(api)})
+    host._jobs[500] = {"started": 0.0, "token": "tok42", "child_pids": [901, 902], "status_file": ""}
+    out = host.handle({"id": 1, "op": "job", "pid": 500})
+    assert out["state"] == "completed" and out["log"] == "Log/medeia-oneshot-20261219-1-902-tok42.log"

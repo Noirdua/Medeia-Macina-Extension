@@ -90,9 +90,9 @@ chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
 async function playRequested(url, title, action) {
   const s = await getSettings()
   setDebug(s.debug)
-  const req = { items: [{ url, title }], mode: action === 'queue' ? 'append' : (s.defaultMode === 'append' ? 'append' : 'replace') }
-  if (s.rememberVolume && typeof s.volume === 'number') req.volume = s.volume
-  await logInfo('background', `external ${action}`, { url: url.slice(0, 200), mode: req.mode })
+  const classification = (await getMatcher()).classify(url)
+  const req = buildPlayRequest({ url, title, settings: s, classification, action })
+  await logInfo('background', `external ${action}`, { url: url.slice(0, 200), mode: req.mode, format: req.items[0].format })
   return callOnce('play', req)
 }
 

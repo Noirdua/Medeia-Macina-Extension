@@ -16,7 +16,7 @@ export function buildReport({ manifest, userAgent, settings, ring, host, hostErr
   parts.push(formatRing(ring) || '(empty)')
   parts.push('\n== native host ==')
   if (host) {
-    parts.push(`host version: ${host.host_version}  platform: ${host.platform}\npython: ${host.executable}\nmedeia: ${host.medeia_path || host.medeia_error || '?'}`)
+    parts.push(`host version: ${host.host_version}  platform: ${host.platform}\npython: ${host.executable}\nmedeia CLI: ${host.medeia_path || host.medeia_error || '?'}\nmedeia API: ${host.api_path || host.api_error || '?'}`)
     parts.push(`\n-- host log: ${host.host_log_path} --\n${host.host_log || '(empty)'}`)
     parts.push(`\n-- mpv log (yt-dlp / ffmpeg errors land here): ${host.mpv_log_path || '(none)'} --\n${host.mpv_log || '(empty)'}`)
     parts.push(`\n-- mpv helper log: ${host.helper_log_path || '(none)'} --\n${host.helper_log || '(empty)'}`)

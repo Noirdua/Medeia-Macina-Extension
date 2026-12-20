@@ -23,7 +23,7 @@ function jsFiles(dir) {
 
 test('manifest is MV3 with the pieces we rely on', () => {
   assert.equal(manifest.manifest_version, 3)
-  assert.equal(manifest.version, '0.4.0')
+  assert.equal(manifest.version, '0.4.1')
   assert.ok(!manifest.content_scripts, 'no content scripts')
   for (const p of ['nativeMessaging', 'storage', 'contextMenus']) assert.ok(manifest.permissions.includes(p), p)
   for (const f of [manifest.background.service_worker, manifest.action.default_popup, manifest.options_ui.page, manifest.icons['128']]) {
@@ -180,17 +180,45 @@ test('bug report contains the pieces and never the key', () => {
     userAgent: 'Edg/130',
     settings: { hydrusKey: key, hydrusUrl: 'http://h:45869' },
     ring: [{ t: '2026-12-11T00:00:00Z', level: 'error', source: 'popup', msg: `GET ?Hydrus-Client-API-Access-Key=${key} failed` }],
-    host: { host_version: '0.3.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m', host_log_path: 'C:/m/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, mpv_log_path: 'C:/m/Log/mpv-extension.log', mpv_log: '[ytdl_hook] ERROR: boom', oneshot_log_path: 'C:/m/Log/medeia-oneshot-1.log', oneshot_log: 'ok', helper_log_path: 'C:/m/Log/medeia-mpv-helper.log', helper_log: '[watch] mpv core NOT answering since 23:53:36', lua_log_path: 'C:/m/Log/medeia-mpv-lua.log', lua_log: 'lua ok' },
+    host: { host_version: '0.3.0', platform: 'win32', executable: 'C:/py/python.exe', medeia_path: 'C:/m-cli', api_path: 'C:/m-api', host_log_path: 'C:/m-cli/Log/medeia-extension-host.log', host_log: `line with access_key=${key}`, mpv_log_path: 'C:/m-cli/Log/mpv-extension.log', mpv_log: '[ytdl_hook] ERROR: boom', oneshot_log_path: 'C:/m-cli/Log/medeia-oneshot-1.log', oneshot_log: 'ok', helper_log_path: 'C:/m-api/Log/medeia-mpv-helper.log', helper_log: '[watch] mpv core NOT answering since 23:53:36', lua_log_path: 'C:/m-cli/Log/medeia-mpv-lua.log', lua_log: 'lua ok' },
   })
   assert.ok(!text.includes(key))
-  for (const want of ['0.3.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'mpv-extension.log', 'medeia-mpv-helper.log', 'mpv core NOT answering', 'medeia-mpv-lua.log', 'ytdl_hook] ERROR: boom', 'popup']) assert.ok(text.includes(want), want)
+  for (const want of ['0.3.0', 'Edg/130', 'http://h:45869', 'medeia-extension-host.log', 'medeia-oneshot-1.log', 'mpv-extension.log', 'medeia-mpv-helper.log', 'mpv core NOT answering', 'medeia-mpv-lua.log', 'ytdl_hook] ERROR: boom', 'popup', 'C:/m-cli', 'C:/m-api']) assert.ok(text.includes(want), want)
   assert.ok(buildReport({ manifest: {}, userAgent: 'x', settings: {}, ring: [], hostError: 'not found' }).includes('host unavailable: not found'))
 })
 
 test('backoff is exponential and capped; missing host is detected', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 10].map((a) => backoffDelay(a)), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000])
   assert.ok(isHostMissing('Specified native messaging host not found.'))
+  assert.ok(isHostMissing('Error when communicating with the native messaging host.'))
+  assert.ok(isHostMissing('Access to the native messaging host was forbidden.'))
   assert.ok(!isHostMissing('some other error'))
+})
+
+test('Bridge sends the configured CLI/API paths to the host', async () => {
+  let sent = null
+  globalThis.chrome = {
+    storage: { local: { get: async (d) => ({ ...(d && typeof d === 'object' ? d : {}), medeiaPath: 'C:/Medeia-CLI', apiPath: 'C:/Medeia-API', pythonPath: 'C:/Medeia-API/.venv/python.exe' }), set: async () => {} } },
+    runtime: {
+      lastError: null,
+      connectNative: () => {
+        const listeners = { msg: [], disc: [] }
+        return {
+          onMessage: { addListener: (f) => listeners.msg.push(f) },
+          onDisconnect: { addListener: (f) => listeners.disc.push(f) },
+          postMessage: (m) => { sent = m; queueMicrotask(() => listeners.msg.forEach((f) => f({ id: m.id, ok: true }))) },
+          disconnect: () => {},
+        }
+      },
+    },
+  }
+  const b = new Bridge({ source: 'test' })
+  assert.equal((await b.call('ping')).ok, true)
+  assert.equal(sent.medeia_path, 'C:/Medeia-CLI')
+  assert.equal(sent.api_path, 'C:/Medeia-API')
+  assert.equal(sent.python_path, 'C:/Medeia-API/.venv/python.exe')
+  b.close()
+  delete globalThis.chrome
 })
 
 test('Bridge: many calls share ONE native port; disconnect resolves pending calls', async () => {

@@ -7,9 +7,10 @@
 <label>Hydrus access key</label><input type="password" id="hydrusKey">
 <div class="small">Stored only in this browser (chrome.storage.local). Media URLs passed to mpv carry the key as a query parameter.</div>
 <label>Hydrus instance name in Medeia (for "Send to Hydrus")</label><input type="text" id="hydrusInstance" placeholder="rpi">
-<label>Medeia-Macina folder</label><input type="text" id="medeiaPath" placeholder="C:\Users\you\Medeia-Macina">
-<label>Python for Medeia commands (optional)</label><input type="text" id="pythonPath" placeholder="C:\Users\you\Medeia-Macina\.venv\Scripts\python.exe">
-<div class="small">Empty = values written by the native host installer.</div>
+<label>Medeia-Macina CLI folder</label><input type="text" id="medeiaPath" placeholder="C:\Users\you\Medeia-Macina-CLI">
+<label>Medeia-Macina API folder (optional)</label><input type="text" id="apiPath" placeholder="C:\Users\you\Medeia-Macina-API">
+<label>Python for Medeia commands (optional)</label><input type="text" id="pythonPath" placeholder="C:\Users\you\Medeia-Macina-API\.venv\Scripts\python.exe">
+<div class="small">Empty = values written by the native host installer. The API folder is auto-detected next to the CLI folder or from the installed API package.</div>
 <h3>Playing pages (YouTube and other yt-dlp sites)</h3>
 <label>Default quality</label>
 <select id="quality"></select>
@@ -31,8 +32,7 @@
 <label><input type="checkbox" id="debug"> Debug logging (more detail; leave off unless asked)</label>
 <p><button id="copy-report">Copy debug info</button> <button id="download-report">Download log</button> <button id="clear-log">Clear extension log</button> <button id="clear-downloads">Clear download files</button></p>
 <div class="small">Clip screenshots and other mpv temp files go in <code>downloads/files</code> next to this extension, not in <code>host/</code>.</div>
-<div class="small">The report holds the extension version, browser, settings (access key redacted), the extension log, and the tail of the host log
-(<code>&lt;Medeia-Macina&gt;\Log\medeia-extension-host.log</code>) and newest <code>medeia-oneshot-*.log</code>. Access keys are stripped.</div>
+<div class="small">The report holds the extension version, browser, settings (access key redacted), the extension log, and the tails of the host/mpv logs (the mpv helper log is read from the Medeia-Macina-API folder). Access keys are stripped.</div>
 <div id="report-status" class="small"></div>
 <script type="module" src="options.js"></script>
 </body></html>

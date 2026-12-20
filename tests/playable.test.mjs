@@ -130,6 +130,8 @@ test('settings migration: audioOnly (a Hydrus search filter) becomes searchAudio
   assert.equal(s.hydrusInstance, 'rpi')
   assert.equal(normalizeSettings({ audioOnly: true }).searchAudioOnly, true)
   assert.equal(normalizeSettings({}).searchAudioOnly, true)
+  assert.equal(normalizeSettings({}).apiPath, '')
+  assert.equal(normalizeSettings({ apiPath: ' C:/Medeia-API ' }).apiPath, ' C:/Medeia-API ')
   // the new key wins over the legacy one
   assert.equal(normalizeSettings({ audioOnly: true, searchAudioOnly: false }).searchAudioOnly, false)
   // nulls from chrome.storage.get (STORAGE_QUERY) are "not stored"

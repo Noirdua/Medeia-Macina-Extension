@@ -8,6 +8,7 @@ export const DEFAULTS = {
   hydrusKey: '',
   hydrusInstance: 'rpi',
   medeiaPath: '',
+  apiPath: '',
   pythonPath: '',
   quality: DEFAULT_QUALITY, // default quality for pages played through yt-dlp
   defaultMode: 'replace', // what the Play actions do: replace the playlist, or add to the queue

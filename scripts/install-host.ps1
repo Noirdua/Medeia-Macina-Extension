@@ -1,14 +1,16 @@
 <#
 Registers the Medeia-Macina native messaging host for Edge and Chrome (current user).
 
-  powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina"
+  powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina-CLI"
 
-Optional: -PythonPath <python.exe> (default: <Medeia>\.venv\Scripts\python.exe, then py/python on PATH)
-          -ExtensionId <id>     (default: the fixed id from extension\manifest.json "key")
+Optional: -ApiPath <Medeia-Macina-API>   (default: auto-detect the CLI folder or its sibling Medeia-Macina-API)
+          -PythonPath <python.exe>      (default: <API>\.venv\Scripts\python.exe, then <CLI>\.venv, then py/python on PATH)
+          -ExtensionId <id>             (default: the fixed id from extension\manifest.json "key")
 #>
 param(
   [Parameter(Mandatory = $true)][string]$MedeiaPath,
   [string]$PythonPath = "",
+  [string]$ApiPath = "",
   [string]$ExtensionId = "mkocmimaopednlkdnfdedaaphnkhijab"
 )
 $ErrorActionPreference = "Stop"
@@ -17,20 +19,46 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $HostDir = Join-Path $RepoRoot "host"
 
 $MedeiaPath = (Resolve-Path $MedeiaPath).Path
-if (-not (Test-Path (Join-Path $MedeiaPath "scripts\cli_entry.py"))) { throw "Not a Medeia-Macina checkout: $MedeiaPath" }
-if (-not (Test-Path (Join-Path $MedeiaPath "plugins\mpv\mpv_ipc.py"))) { Write-Warning "Medeia mpv plugin not found under $MedeiaPath\plugins\mpv (install it with .plugin -add mpv)" }
+if (-not (Test-Path (Join-Path $MedeiaPath "scripts\cli_entry.py"))) { throw "Not a Medeia-Macina CLI checkout: $MedeiaPath (scripts\cli_entry.py missing)" }
+
+if (-not $ApiPath) {
+  $apiCandidates = @($MedeiaPath, (Join-Path (Split-Path -Parent $MedeiaPath) "Medeia-Macina-API"))
+  foreach ($candidate in $apiCandidates) {
+    if ((Test-Path (Join-Path $candidate "SYS")) -and (Test-Path (Join-Path $candidate "PluginCore"))) {
+      $ApiPath = (Resolve-Path $candidate).Path
+      break
+    }
+  }
+} else {
+  $ApiPath = (Resolve-Path $ApiPath).Path
+}
+if ($ApiPath -and (-not ((Test-Path (Join-Path $ApiPath "SYS")) -and (Test-Path (Join-Path $ApiPath "PluginCore"))))) {
+  throw "Not a Medeia-Macina-API checkout: $ApiPath"
+}
+$CorePath = if ($ApiPath) { $ApiPath } else { $MedeiaPath }
+if (-not (Test-Path (Join-Path $CorePath "plugins\mpv\mpv_ipc.py"))) {
+  Write-Warning "Medeia mpv plugin not found under $CorePath\plugins\mpv (install it with .plugin -add mpv)"
+}
 
 if (-not $PythonPath) {
-  $venv = Join-Path $MedeiaPath ".venv\Scripts\python.exe"
-  if (Test-Path $venv) { $PythonPath = $venv }
-  elseif (Get-Command py -ErrorAction SilentlyContinue) { $PythonPath = (& py -3 -c "import sys; print(sys.executable)").Trim() }
-  else { $PythonPath = (Get-Command python -ErrorAction Stop).Source }
+  $venvCandidates = @()
+  if ($ApiPath) { $venvCandidates += (Join-Path $ApiPath ".venv\Scripts\python.exe") }
+  $venvCandidates += (Join-Path $MedeiaPath ".venv\Scripts\python.exe")
+  foreach ($venv in $venvCandidates) {
+    if (Test-Path $venv) { $PythonPath = $venv; break }
+  }
+  if (-not $PythonPath) {
+    if (Get-Command py -ErrorAction SilentlyContinue) { $PythonPath = (& py -3 -c "import sys; print(sys.executable)").Trim() }
+    else { $PythonPath = (Get-Command python -ErrorAction Stop).Source }
+  }
 }
 if (-not (Test-Path $PythonPath)) { throw "Python not found: $PythonPath" }
 
 # Host settings (read by host\medeia_host.py; the extension's Settings override them).
 function Write-NoBom([string]$Path, [string]$Text) { [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding $false)) }
-Write-NoBom (Join-Path $HostDir "host_config.json") (@{ medeia_path = $MedeiaPath; python_path = $PythonPath } | ConvertTo-Json)
+$hostConfig = @{ medeia_path = $MedeiaPath; python_path = $PythonPath }
+if ($ApiPath) { $hostConfig.api_path = $ApiPath }
+Write-NoBom (Join-Path $HostDir "host_config.json") ($hostConfig | ConvertTo-Json)
 
 # Launcher: browsers start this with stdin/stdout as the message pipe.
 $bat = Join-Path $HostDir "medeia_host.bat"
@@ -66,6 +94,7 @@ foreach ($browser in @("Microsoft\Edge", "Google\Chrome")) {
   Write-Host "Registered $key -> $manifestPath"
 }
 Write-Host "Python: $PythonPath"
-Write-Host "Medeia: $MedeiaPath"
+Write-Host "Medeia CLI: $MedeiaPath"
+if ($ApiPath) { Write-Host "Medeia API: $ApiPath" }
 Write-Host "Extension id: $ExtensionId"
 Write-Host "Done. Restart Edge/Chrome."

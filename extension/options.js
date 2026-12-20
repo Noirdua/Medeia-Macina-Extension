@@ -5,7 +5,7 @@ import { HydrusClient, baseUrl, loopbackWarning } from './lib/hydrus.js'
 import { QUALITIES } from './lib/quality.js'
 import { loadCache } from './lib/domains.js'
 
-const FIELDS = ['hydrusUrl', 'hydrusKey', 'hydrusInstance', 'medeiaPath', 'pythonPath']
+const FIELDS = ['hydrusUrl', 'hydrusKey', 'hydrusInstance', 'medeiaPath', 'apiPath', 'pythonPath']
 const $ = (id) => document.getElementById(id)
 const say = (t) => { $('status').textContent = t }
 
@@ -68,7 +68,9 @@ $('test').onclick = async () => {
   const ping = await callOnce('ping', {}, 'options')
   if (ping.ok) {
     lines.push(`Native host: OK (v${ping.version}, python ${ping.python})\nHost log: ${ping.log}`)
-    lines.push(ping.medeia_error ? 'Medeia: ' + ping.medeia_error : 'Medeia: ' + ping.medeia_path)
+    lines.push(ping.medeia_error ? 'Medeia CLI: ' + ping.medeia_error : 'Medeia CLI: ' + ping.medeia_path)
+    if (ping.api_path) lines.push('Medeia API: ' + ping.api_path)
+    else if (ping.api_error) lines.push('Medeia API: ' + ping.api_error)
     lines.push(ping.mpv_error ? 'mpv: ' + ping.mpv_error : `mpv: ${ping.mpv_running ? 'running' : 'not running (starts on first play)'}`)
   } else {
     lines.push('Native host: ' + ping.error + (ping.hostMissing ? '\nRun scripts\\install-host.ps1 (see README), then restart the browser.' : ''))

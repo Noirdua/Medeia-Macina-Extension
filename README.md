@@ -4,7 +4,7 @@ Browser extension (Manifest V3, Edge and Chrome) that drives **mpv through Medei
 
 - Search your Hydrus library by tags (audio-only toggle), see title/artist/album and thumbnails, and **play or queue** results (one, or all) in mpv.
 - Control mpv from the popup: play/pause, previous/next, ±10 s, seek bar, volume, now playing and the playlist (click an entry to jump to it).
-- Right-click menu: **Play this page in mpv** (YouTube etc.: the host resolves the page URL with Medeia's own yt-dlp plugin, the same path the Medeia mpv UI uses, instead of mpv's built-in ytdl hook), **Play / Queue link in mpv**, **Send page/link to Hydrus** (runs Medeia's `file -download -url … | file -add -plugin hydrusnetwork -instance rpi` one-shot; the result shows up as an mpv OSD and in `Medeia-Macina\Log\medeia-oneshot-*.log`).
+- Right-click menu: **Play this page in mpv** (YouTube etc.: the host resolves the page URL with Medeia's own yt-dlp plugin, the same path the Medeia mpv UI uses, instead of mpv's built-in ytdl hook), **Play / Queue link in mpv**, **Send page/link to Hydrus** (runs Medeia's `file -download -url … | file -add -plugin hydrusnetwork -instance rpi` one-shot; the result shows up as an mpv OSD and in the CLI checkout's `Log\medeia-oneshot-*.log`).
 
 It replaces the playback side of [hydrusnetwork-player](https://github.com/Noirdua/hydrusnetwork-player) and its open-in-mpv userscript: no web server, `mpv-handler://` registration, or userscript manager is needed.
 
@@ -26,36 +26,37 @@ Host ops: `ping`, `watch`/`unwatch` (push `status` events), `get_logs`, `set_deb
 
 ## Install on Windows (Edge)
 
-Requirements: a working Medeia-Macina checkout with the mpv plugin installed (`plugins\mpv`), plus mpv and Python (Medeia's `.venv`).
+Requirements: the split Medeia-Macina checkouts — `Medeia-Macina-CLI` and `Medeia-Macina-API` (with `.venv` and the mpv plugin under `plugins\mpv`) — plus mpv. The old single-repo layout still works too.
 
 1. Clone this repo, for example to `C:\Users\<you>\Medeia-Macina-Extension`.
 2. Register the native host. From that folder, in PowerShell (no admin needed, it writes to HKCU):
    ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina"
+   powershell -ExecutionPolicy Bypass -File scripts\install-host.ps1 -MedeiaPath "C:\path\to\Medeia-Macina-CLI"
    ```
-   It picks `<Medeia>\.venv\Scripts\python.exe` by default (override with `-PythonPath`). It writes `host\host_config.json`, `host\medeia_host.bat` and `host\com.medeia.macina.json`, and registers them under
-   `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.medeia.macina` (and the same key for Chrome).
+   It auto-detects `Medeia-Macina-API` in the same folder or beside the CLI checkout (override with `-ApiPath`), picks `<API>\.venv\Scripts\python.exe` by default (then `<CLI>\.venv`, then `py`/`python`; override with `-PythonPath`), and writes `medeia_path`, `api_path` and `python_path` to `host\host_config.json`. It also writes `host\medeia_host.bat` and `host\com.medeia.macina.json`, and registers them under
+   `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.medeia.macina` (and the same key for Chrome). The Settings page can override the same paths; leave them empty to use the installer values.
 3. In Edge, open `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick the `extension` folder.
    The extension id must be `mkocmimaopednlkdnfdedaaphnkhijab`. It is pinned by the `key` in the manifest and allowed by the installer.
 4. Open the extension's **Settings**:
    - Hydrus API URL (for example `http://<rpi-ip>:45869`) and access key. Accept the site-access prompt when you save.
    - Instance name: `rpi`.
-   - The Medeia folder and Python can stay empty because they come from the installer.
+   - The Medeia CLI/API folders and Python can stay empty because they come from the installer.
 
-   Then click **Test connection**. It should report Hydrus OK, native host OK and the Medeia path.
+   Then click **Test connection**. It should report Hydrus OK, native host OK, the Medeia CLI path and the auto-detected Medeia API path.
 5. Restart Edge if the popup says the native host is not installed.
 
 Uninstall with `scripts\uninstall-host.ps1` and remove the extension.
 
-**Troubleshooting:** "Specified native messaging host not found" means step 2 didn't register the host, or Edge wasn't restarted. For host errors, run `host\medeia_host.bat` by hand to catch Python errors. "Send to Hydrus" failures are written to the newest `Medeia-Macina\Log\medeia-oneshot-*.log`.
+**Troubleshooting:** "Specified native messaging host not found" means step 2 didn't register the host, or Edge wasn't restarted. "Error when communicating with the native messaging host" usually means `host_config.json` / `medeia_host.bat` still point at an old Python path or folder; re-run step 2. For other host errors, run `host\medeia_host.bat` by hand to catch Python errors. "Send to Hydrus" failures are written to the newest `Log\medeia-oneshot-*.log` under the CLI checkout; the host drives the new API frontend (`MM_ROOT` points at the API checkout so config and the API token are loaded from its DB).
 
 ## Logs and bug reports
 
 | What | Where |
 | --- | --- |
-| Native host log (rotating, about 1 MB x 3, access keys stripped) | `<Medeia-Macina>\Log\medeia-extension-host.log` |
-| mpv's own log (yt-dlp/ffmpeg errors, load failures; written by every mpv the host starts) | `<Medeia-Macina>\Log\mpv-extension.log` |
-| One-shot runs ("Send to Hydrus") | `<Medeia-Macina>\Log\medeia-oneshot-*.log` |
+| Native host log (rotating, about 1 MB x 3, access keys stripped) | `<Medeia-Macina-CLI>\Log\medeia-extension-host.log` |
+| mpv's own log (yt-dlp/ffmpeg errors, load failures; written by every mpv the host starts) | `<Medeia-Macina-CLI>\Log\mpv-extension.log` |
+| mpv helper log (yt-dlp resolve timings) | `<Medeia-Macina-API>\Log\medeia-mpv-helper.log` |
+| One-shot runs ("Send to Hydrus") | `<Medeia-Macina-CLI>\Log\medeia-oneshot-*.log` (fallback: API `Log\`) |
 | Extension log (last 500 entries: host connects/disconnects, errors, Hydrus failures) | `chrome.storage.local`, shown in the report |
 
 **Export a report:** extension **Settings → Bug report → Copy debug info** or **Download log**. It bundles the extension version, browser, settings with the access key redacted, the extension log, and the tail of the host log and the newest one-shot log. Turn on **Debug logging** there only when asked (it logs request timings and status polls, so it is off by default).
@@ -69,7 +70,7 @@ Uninstall with `scripts\uninstall-host.ps1` and remove the extension.
 ```
 npm test              # extension lint/build checks + Hydrus helper tests (node --test)
 python -m pytest -q   # host protocol tests; the mpv integration test needs mpv and the
-                      # Medeia-Macina / Medeia-Macina-Plugin checkouts next to this repo
+                      # Medeia-Macina-CLI / Medeia-Macina-API checkouts next to this repo
 python scripts/measure_host.py spawn|port|idle [secs]   # host CPU / spawns per minute
 npm run build         # dist/medeia-macina-extension.zip
 ```
