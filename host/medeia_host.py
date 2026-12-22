@@ -213,6 +213,12 @@ _ERROR_LINE = re.compile(r"(error|fail|403|404|unable|forbidden|not found|unsupp
 # mpv --log-file lines look like "[  0.049][v][cplayer] ..."; verbose/debug/trace/info lines are
 # chatter ("Failed sending hook command ...", "DR failed") and must not be reported as play errors.
 _QUIET_LEVEL = re.compile(r"^\[\s*[\d.]+\]\[[vdti]\]")
+# Non-fatal background Lua probe errors that can appear while the requested
+# video is loading or already playing successfully.
+_IGNORE_ERROR_LINE = re.compile(
+    r"\[medeia\]\s+(?:fetch|prefetch)-formats:|client removed during hook handling",
+    re.I,
+)
 
 
 def mpv_log_errors(path: Path, offset: int, limit: int = 6) -> List[str]:
@@ -224,6 +230,7 @@ def mpv_log_errors(path: Path, offset: int, limit: int = 6) -> List[str]:
     except Exception:
         return []
     lines = [redact(ln.strip()) for ln in text.splitlines() if _ERROR_LINE.search(ln) and "[statusline]" not in ln
+             and not _IGNORE_ERROR_LINE.search(ln)
              and (not _QUIET_LEVEL.match(ln) or "ERROR:" in ln)]
     return lines[-limit:]
 
@@ -889,17 +896,18 @@ class Host:
                             log.warning("seek to start %ss failed: %s", start, exc)
                     return
                 errors = mpv_log_errors(mpv_log, mark)
-                if (idle and age >= 4.0) or errors:
+                if idle and age >= 4.0:
                     log.info("post-play check (%s) +%.0fs: %s errors=%s", kind, age, redact(json.dumps(props, default=str)), errors)
                     self.emit({"event": "play-warning", "ok": False, "kind": kind, "idle": idle, "errors": errors,
-                               "error": "mpv is idle after loading; see %s" % mpv_log if idle and not errors else "; ".join(errors)})
+                               "error": "mpv is idle after loading; see %s" % mpv_log if not errors else "; ".join(errors)})
                     return
                 if age >= PLAYBACK_DEADLINE and not warned_stall:
                     warned_stall = True
-                    log.warning("post-play (%s) +%.0fs: still not playing: %s", kind, age, redact(json.dumps(props, default=str)))
+                    log.warning("post-play (%s) +%.0fs: still not playing: %s errors=%s", kind, age, redact(json.dumps(props, default=str)), errors)
+                    detail = "; ".join(errors) if errors else "buffering: %s" % props.get("paused-for-cache")
                     self.emit({"event": "play-warning", "ok": False, "kind": kind, "stalled": True,
-                               "error": "mpv has not started playing %.0fs after loading (buffering: %s). See the mpv log in the bug report."
-                               % (age, props.get("paused-for-cache"))})
+                               "error": "mpv has not started playing %.0fs after loading (%s). See the mpv log in the bug report."
+                               % (age, detail)})
                 if age >= PLAYBACK_DEADLINE * 4:
                     return
 
