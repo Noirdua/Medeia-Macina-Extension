@@ -28,11 +28,15 @@ def proc_cpu(pid: int) -> float:
     return (int(parts[11]) + int(parts[12])) / os.sysconf("SC_CLK_TCK")
 
 
-def start_host(tmp_path, cfg=None):
+def start_host(tmp_path, cfg=None, extra_env=None):
     root = tmp_path / "medeia"
     (root / "scripts").mkdir(parents=True, exist_ok=True)
     (root / "scripts" / "cli_entry.py").write_text("")
     env = {**os.environ, "MEDEIA_MACINA_ROOT": str(root), "PYTHONPATH": ""}
+    for key in ("MEDEIA_API_ROOT", "MEDEIA_ROOT", "MM_ROOT"):
+        env.pop(key, None)
+    if extra_env:
+        env.update(extra_env)
     p = subprocess.Popen([sys.executable, str(Path(mh.__file__))], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, env=env)
     return p, root
@@ -71,8 +75,11 @@ def test_idle_host_uses_no_cpu_and_exits_on_eof(tmp_path):
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc cpu accounting")
 def test_failing_watch_backs_off_instead_of_spinning(tmp_path):
-    p, root = start_host(tmp_path)
-    (tmp_path / "medeia" / "plugins").mkdir(exist_ok=True)  # Medeia import fails: every poll errors
+    root = tmp_path / "medeia"
+    (root / "SYS").mkdir(parents=True, exist_ok=True)
+    (root / "PluginCore").mkdir(parents=True, exist_ok=True)
+    (root / "plugins").mkdir(parents=True, exist_ok=True)  # mpv plugin missing: every poll errors
+    p, root = start_host(tmp_path, extra_env={"MEDEIA_API_ROOT": str(root)})
     r = call(p, {"id": 1, "op": "watch", "interval": 1})
     assert r["ok"]
     time.sleep(0.5)
