@@ -551,8 +551,9 @@ class Host:
             if stale:
                 self.recover_stuck(mpv, "mpv process(es) %s own the pipe name but are not serving it" % stale)
         mod = getattr(self, "_mpv_mod", None)
-        if mod is not None and hasattr(mod, "_check_mpv_availability"):
-            ok, reason = mod._check_mpv_availability()
+        avail_fn = getattr(mod, "check_mpv_availability", None) or getattr(mod, "_check_mpv_availability", None)
+        if callable(avail_fn):
+            ok, reason = avail_fn()
             if not ok:
                 raise HostError("mpv unavailable: %s" % reason)
         root = self.medeia_root(msg) if self._mpv_factory is None else None
@@ -806,7 +807,10 @@ class Host:
                             data["start"] = start
                         if append:
                             data["append"] = True
-                        box["result"] = ph._run_op("ytdlp-resolve", data)
+                        run_op_fn = getattr(ph, "run_op", None) or getattr(ph, "_run_op", None)
+                        if not callable(run_op_fn):
+                            raise HostError("mpv pipeline_helper does not expose run_op")
+                        box["result"] = run_op_fn("ytdlp-resolve", data)
                     except Exception as exc:  # noqa: BLE001
                         box["exc"] = exc
                         box["tb"] = traceback.format_exc()
