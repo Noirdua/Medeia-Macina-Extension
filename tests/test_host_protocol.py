@@ -821,3 +821,57 @@ def test_job_status_prefers_unique_job_token(tmp_path):
     host._jobs[500] = {"started": 0.0, "token": "tok42", "child_pids": [901, 902], "status_file": ""}
     out = host.handle({"id": 1, "op": "job", "pid": 500})
     assert out["state"] == "completed" and out["log"] == "Log/medeia-oneshot-20261219-1-902-tok42.log"
+
+
+def test_ensure_mpv_prefers_public_check_mpv_availability_with_legacy_fallback():
+    import types
+
+    calls = []
+    mpv = FakeMpv(running=False)
+    host = mh.Host(mpv_factory=lambda: mpv)
+    host._mpv_mod = types.SimpleNamespace(
+        check_mpv_availability=lambda: (calls.append('public') or True, None),
+        _check_mpv_availability=lambda: (calls.append('private') or False, 'legacy'),
+    )
+    host.ensure_running({})
+    assert calls == ['public']
+
+    calls.clear()
+    mpv2 = FakeMpv(running=False)
+    host2 = mh.Host(mpv_factory=lambda: mpv2)
+    host2._mpv_mod = types.SimpleNamespace(
+        _check_mpv_availability=lambda: (calls.append('private') or True, None),
+    )
+    host2.ensure_running({})
+    assert calls == ['private']
+
+
+def test_ytdlp_resolve_prefers_public_run_op_with_legacy_fallback(monkeypatch):
+    import threading
+    import types
+
+    calls = []
+    done = threading.Event()
+    mpv = FakeMpv(running=True)
+    host = mh.Host(mpv_factory=lambda: mpv)
+    def _pub(op, data):
+        calls.append(('public', op))
+        done.set()
+        return {'ok': True, 'title': 'Public'}
+    def _priv(op, data):
+        calls.append(('private', op))
+        done.set()
+        return {'ok': True, 'title': 'Private'}
+    pub_ph = types.SimpleNamespace(run_op=_pub, _run_op=_priv)
+    monkeypatch.setattr(host, '_helper_module', lambda msg: pub_ph)
+    host._resolve_async({}, mpv, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+    assert done.wait(timeout=5)
+    assert calls == [('public', 'ytdlp-resolve')]
+
+    calls.clear()
+    done.clear()
+    priv_ph = types.SimpleNamespace(_run_op=_priv)
+    monkeypatch.setattr(host, '_helper_module', lambda msg: priv_ph)
+    host._resolve_async({}, mpv, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+    assert done.wait(timeout=5)
+    assert calls == [('private', 'ytdlp-resolve')]
